@@ -1,0 +1,55 @@
+name: Build
+
+# Builds PowerWashVR.dll and attaches it to the run as an artifact.
+#
+# The project compiles against MelonLoader and the game's generated
+# assemblies, which a build machine does not have; they are kept on the
+# build-refs branch of this repository (see its README).
+#
+# Runs on every push to main, and by hand for any branch:
+#   Actions -> Build -> Run workflow, or
+#   gh workflow run build.yml -f ref=<branch>
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Branch, tag or commit to build
+        required: true
+        default: main
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Check out the source
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          path: src
+
+      - name: Check out the reference assemblies
+        uses: actions/checkout@v4
+        with:
+          ref: build-refs
+          path: refs
+
+      - name: Set up .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+
+      - name: Build
+        run: dotnet build "src\PWS2 VR Mod 2.0 - Source\PowerWashVR.csproj" -c Release -p:GamePath="${{ github.workspace }}\refs"
+
+      - name: Upload PowerWashVR.dll
+        uses: actions/upload-artifact@v4
+        with:
+          name: PowerWashVR-${{ github.run_number }}
+          path: src/PWS2 VR Mod 2.0 - Source/bin/Release/net6.0/PowerWashVR.dll
+          if-no-files-found: error
