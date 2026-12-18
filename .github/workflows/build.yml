@@ -9,6 +9,11 @@ name: Build
 # Runs on every push to main, and by hand for any branch:
 #   Actions -> Build -> Run workflow, or
 #   gh workflow run build.yml -f ref=<branch>
+#
+# Artifacts can only be downloaded by signed-in GitHub users. To get a
+# download anyone can use, give a tag as well: the DLL is then published as
+# a pre-release of this repository.
+#   gh workflow run build.yml -f ref=<branch> -f release=<tag>
 
 on:
   push:
@@ -19,9 +24,13 @@ on:
         description: Branch, tag or commit to build
         required: true
         default: main
+      release:
+        description: Publish as a public pre-release with this tag (empty for none)
+        required: false
+        default: ''
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   build:
@@ -53,3 +62,21 @@ jobs:
           name: PowerWashVR-${{ github.run_number }}
           path: src/PWS2 VR Mod 2.0 - Source/bin/Release/net6.0/PowerWashVR.dll
           if-no-files-found: error
+
+      - name: Publish pre-release
+        if: ${{ inputs.release != '' }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.release }}
+          REF: ${{ inputs.ref }}
+        run: |
+          sha=$(git -C src rev-parse HEAD)
+          dll="src/PWS2 VR Mod 2.0 - Source/bin/Release/net6.0/PowerWashVR.dll"
+          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$dll" --clobber -R "$GITHUB_REPOSITORY"
+          else
+            gh release create "$TAG" "$dll" -R "$GITHUB_REPOSITORY" --prerelease --target "$sha" \
+              --title "Test build: $REF" \
+              --notes "Unofficial test build of \`$REF\` at $sha, built by GitHub Actions run $GITHUB_RUN_ID. Not a release of the mod."
+          fi
