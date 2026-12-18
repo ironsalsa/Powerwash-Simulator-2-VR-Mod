@@ -93,6 +93,18 @@ internal sealed class BodySync
 
 		internal readonly PoseTrack GrabTrack = new PoseTrack();
 
+		// The held object while it is drawn on the hand: where the game had
+		// it (put back after drawing) and where this mod put it.
+		internal Transform GrabMoved;
+
+		internal Vector3 GrabHomePosition;
+
+		internal Vector3 GrabSetPosition;
+
+		internal Quaternion GrabHomeRotation = Quaternion.identity;
+
+		internal Quaternion GrabSetRotation = Quaternion.identity;
+
 		internal bool WasherAway;
 
 		internal readonly PoseTrack AwayTrack = new PoseTrack();
@@ -2405,6 +2417,88 @@ internal sealed class BodySync
 				log.Msg($"body sync: holding \"{network.name}\" in a player's {(remote.GrabRight ? "right" : "left")} hand");
 			}
 		}
-		OnHand(rig, remote.Character.transform, remote.GrabTrack, remote.GrabItem);
+		// The object is the game's own networked one, and the game works
+		// with its pose: a host checks a joining player's placement against
+		// its own copy, and refused every one while that copy was left on the
+		// hand (the joiner could pick up but never put down). So the move is
+		// only for drawing: the game's pose is kept and put back afterwards.
+		Transform item = remote.GrabItem;
+		if (!restoreFailed && restoreRoutine == null)
+		{
+			try
+			{
+				restoreRoutine = MelonCoroutines.Start(AfterRender());
+				log.Msg("body sync: held objects are put back after drawing (ladder fix test build)");
+			}
+			catch (Exception exception)
+			{
+				restoreFailed = true;
+				log.Warning("body sync: no end-of-frame hook (" + exception.GetType().Name + "); held objects stay where the game has them");
+			}
+		}
+		// Without a way to put it back, the object is not moved at all.
+		if (restoreRoutine == null)
+		{
+			return;
+		}
+		item.GetPositionAndRotation(out var position, out var rotation);
+		// Still where this mod left it (nothing put it back, and the game has
+		// not moved it since): the pose kept earlier is still the game's.
+		bool stale = (object)remote.GrabMoved != null && remote.GrabMoved == item && position == remote.GrabSetPosition && rotation == remote.GrabSetRotation;
+		if (!stale)
+		{
+			remote.GrabHomePosition = position;
+			remote.GrabHomeRotation = rotation;
+		}
+		OnHand(rig, remote.Character.transform, remote.GrabTrack, item);
+		item.GetPositionAndRotation(out remote.GrabSetPosition, out remote.GrabSetRotation);
+		remote.GrabMoved = item;
+	}
+
+	private object restoreRoutine;
+
+	private bool restoreFailed;
+
+	// After everything has been drawn: held objects go back to where the game
+	// had them, before its next update or network message reads their pose.
+	private System.Collections.IEnumerator AfterRender()
+	{
+		WaitForEndOfFrame wait = new WaitForEndOfFrame();
+		while (true)
+		{
+			yield return wait;
+			try
+			{
+				RestoreGrabbed();
+			}
+			catch
+			{
+				// Next frame.
+			}
+		}
+	}
+
+	private void RestoreGrabbed()
+	{
+		foreach (var (_, remote) in remotes)
+		{
+			Transform item = remote.GrabMoved;
+			if ((object)item == null)
+			{
+				continue;
+			}
+			remote.GrabMoved = null;
+			if (item == null)
+			{
+				continue;
+			}
+			// Only if it is still where this mod put it: anything that moved
+			// it since knows better.
+			item.GetPositionAndRotation(out var position, out var rotation);
+			if (position == remote.GrabSetPosition && rotation == remote.GrabSetRotation)
+			{
+				item.SetPositionAndRotation(remote.GrabHomePosition, remote.GrabHomeRotation);
+			}
+		}
 	}
 }
