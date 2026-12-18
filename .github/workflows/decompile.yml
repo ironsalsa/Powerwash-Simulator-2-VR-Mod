@@ -44,7 +44,7 @@ jobs:
           dll=$(find dl/x -name PowerWashVR.dll | head -1)
           sha256sum "$dll"
           dotnet tool install -g ilspycmd
-          export PATH="$PATH:$USERPROFILE/.dotnet/tools"
+          export PATH="$PATH:$(cygpath -u "$USERPROFILE")/.dotnet/tools"; dotnet --list-runtimes
           ilspycmd --version
           ilspycmd --help
           ilspycmd "$dll" -p -o out --nested-directories -lv CSharp11_0 \
