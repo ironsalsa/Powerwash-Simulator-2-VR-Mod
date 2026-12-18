@@ -44,7 +44,7 @@ jobs:
           dll=$(find dl/x -name PowerWashVR.dll | head -1)
           sha256sum "$dll"
           dotnet tool install ilspycmd --tool-path tools
-          ls -la tools; ilspycmd() { "$PWD/tools/ilspycmd.exe" "$@"; }
+          cp "$dll" dl/PowerWashVR.dll; dll=dl/PowerWashVR.dll; ilspycmd() { cmd //c "tools\\ilspycmd.cmd" "$@"; }
           ilspycmd --version
           ilspycmd --help
           ilspycmd "$dll" -p -o out --nested-directories -lv CSharp11_0 \
