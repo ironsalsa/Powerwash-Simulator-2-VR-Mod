@@ -39,7 +39,7 @@ jobs:
         run: |
           set -e
           gh release download "$TAG" -R Minibattle/Powerwash-Simulator-2-VR-Mod -p "Update.Files.zip" -D dl
-          unzip -q dl/Update.Files.zip -d dl/x
+          7z x -y -odl/x dl/Update.Files.zip > /dev/null
           find dl/x -type f
           dll=$(find dl/x -name PowerWashVR.dll | head -1)
           sha256sum "$dll"
