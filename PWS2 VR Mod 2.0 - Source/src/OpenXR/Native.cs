@@ -1,224 +1,204 @@
+using System;
+using System.IO;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text;
 
 namespace PowerWashVR.OpenXR;
 
-// P/Invoke surface of UnityOpenXR.dll (com.unity.xr.openxr 1.18.0).
-//
-// The game ships no XR provider, but Unity registers the provider's subsystem
-// descriptors from Data/UnitySubsystems/UnityOpenXR/UnitySubsystemsManifest.json
-// at startup. Everything Unity's managed loader does on top of that is a plain
-// P/Invoke into this library, so the mod takes the loader's place.
-//
-// Every signature below is transcribed from the package source
-// (OpenXRLoader.cs, OpenXRLoaderBase.cs, Settings/OpenXRRenderSettings.cs,
-// input/OpenXRInput.cs, Features/OpenXRFeature.cs). Marshalling attributes are
-// copied exactly; bool returns are U1, bool parameters are I1.
 internal static class Native
 {
-    internal const string Library = "UnityOpenXR";
+	internal enum NativeEvent
+	{
+		XrSetupConfigValues,
+		XrSystemIdChanged,
+		XrInstanceChanged,
+		XrSessionChanged,
+		XrBeginSession,
+		XrSessionStateChanged,
+		XrChangedSpaceApp,
+		XrEndSession,
+		XrDestroySession,
+		XrDestroyInstance,
+		XrIdle,
+		XrReady,
+		XrSynchronized,
+		XrVisible,
+		XrFocused,
+		XrStopping,
+		XrExiting,
+		XrLossPending,
+		XrInstanceLossPending,
+		XrRestartRequested,
+		XrRequestRestartLoop,
+		XrRequestGetSystemLoop,
+		XrExtensionsReady
+	}
 
-    internal enum NativeEvent
-    {
-        XrSetupConfigValues,
-        XrSystemIdChanged,
-        XrInstanceChanged,
-        XrSessionChanged,
-        XrBeginSession,
-        XrSessionStateChanged,
-        XrChangedSpaceApp,
-        XrEndSession,
-        XrDestroySession,
-        XrDestroyInstance,
-        XrIdle,
-        XrReady,
-        XrSynchronized,
-        XrVisible,
-        XrFocused,
-        XrStopping,
-        XrExiting,
-        XrLossPending,
-        XrInstanceLossPending,
-        XrRestartRequested,
-        XrRequestRestartLoop,
-        XrRequestGetSystemLoop,
-        XrExtensionsReady,
-    }
+	internal enum RenderMode
+	{
+		MultiPass,
+		SinglePassInstanced
+	}
 
-    internal enum RenderMode
-    {
-        MultiPass = 0,
-        SinglePassInstanced = 1,
-    }
+	internal enum LatencyOptimization
+	{
+		PrioritizeRendering,
+		PrioritizeInputPolling
+	}
 
-    internal enum LatencyOptimization
-    {
-        PrioritizeRendering = 0,
-        PrioritizeInputPolling = 1,
-    }
+	internal delegate void ReceiveNativeEvent(NativeEvent nativeEvent, ulong payload);
 
-    internal delegate void ReceiveNativeEvent(NativeEvent nativeEvent, ulong payload);
+	[StructLayout(LayoutKind.Explicit)]
+	internal struct SerializedGuid
+	{
+		[FieldOffset(0)]
+		public ulong Low;
 
-    private static bool resolverInstalled;
+		[FieldOffset(8)]
+		public ulong High;
+	}
 
-    // CoreCLR does not search Data/Plugins/x86_64 for P/Invoke targets, so the
-    // library is resolved by full path.
-    internal static void InstallResolver(Assembly assembly, string pluginDirectory)
-    {
-        if (resolverInstalled)
-            return;
+	internal struct SerializedBinding
+	{
+		public ulong ActionId;
 
-        resolverInstalled = true;
-        NativeLibrary.SetDllImportResolver(assembly, (name, _, _) =>
-        {
-            if (!string.Equals(name, Library, StringComparison.Ordinal))
-                return IntPtr.Zero;
+		public string Path;
+	}
 
-            return NativeLibrary.TryLoad(Path.Combine(pluginDirectory, "UnityOpenXR.dll"), out var handle)
-                ? handle
-                : IntPtr.Zero;
-        });
-    }
+	internal const string Library = "UnityOpenXR";
 
-    internal static byte[] Wide(string value) => Encoding.Unicode.GetBytes(value + '\0');
+	private static bool resolverInstalled;
 
-    // ---- loader -----------------------------------------------------------
+	internal static void InstallResolver(Assembly assembly, string pluginDirectory)
+	{
+		if (resolverInstalled)
+		{
+			return;
+		}
+		resolverInstalled = true;
+		NativeLibrary.SetDllImportResolver(assembly, (string name, Assembly _, DllImportSearchPath? _) =>
+		{
+			if (!string.Equals(name, "UnityOpenXR", StringComparison.Ordinal))
+			{
+				return IntPtr.Zero;
+			}
+			IntPtr handle;
+			return (!NativeLibrary.TryLoad(Path.Combine(pluginDirectory, "UnityOpenXR.dll"), out handle)) ? IntPtr.Zero : handle;
+		});
+	}
 
-    [DllImport(Library, EntryPoint = "main_LoadOpenXRLibrary")]
-    [return: MarshalAs(UnmanagedType.U1)]
-    internal static extern bool LoadOpenXRLibrary(byte[] loaderPath);
+	internal static byte[] Wide(string value)
+	{
+		return Encoding.Unicode.GetBytes(value + "\0");
+	}
 
-    [DllImport(Library, EntryPoint = "NativeConfig_SetCallbacks")]
-    internal static extern void SetCallbacks(ReceiveNativeEvent callback);
+	[DllImport("UnityOpenXR", EntryPoint = "main_LoadOpenXRLibrary")]
+	[return: MarshalAs(UnmanagedType.U1)]
+	internal static extern bool LoadOpenXRLibrary(byte[] loaderPath);
 
-    [DllImport(Library, EntryPoint = "NativeConfig_SetApplicationInfo", CharSet = CharSet.Ansi)]
-    internal static extern void SetApplicationInfo(string applicationName, string applicationVersion,
-        uint applicationVersionHash, string engineVersion);
+	[DllImport("UnityOpenXR", EntryPoint = "NativeConfig_SetCallbacks")]
+	internal static extern void SetCallbacks(ReceiveNativeEvent callback);
 
-    [DllImport(Library, EntryPoint = "session_SetSuccessfullyInitialized")]
-    internal static extern void SetSuccessfullyInitialized([MarshalAs(UnmanagedType.I1)] bool value);
+	[DllImport("UnityOpenXR", CharSet = CharSet.Ansi, EntryPoint = "NativeConfig_SetApplicationInfo")]
+	internal static extern void SetApplicationInfo(string applicationName, string applicationVersion, uint applicationVersionHash, string engineVersion);
 
-    [DllImport(Library, EntryPoint = "NativeConfig_GetProcAddressPtr")]
-    internal static extern IntPtr GetProcAddressPtr([MarshalAs(UnmanagedType.I1)] bool loaderDefault);
+	[DllImport("UnityOpenXR", EntryPoint = "session_SetSuccessfullyInitialized")]
+	internal static extern void SetSuccessfullyInitialized([MarshalAs(UnmanagedType.I1)] bool value);
 
-    [DllImport(Library, EntryPoint = "NativeConfig_SetProcAddressPtrAndLoadStage1")]
-    internal static extern void SetProcAddressPtrAndLoadStage1(IntPtr function);
+	[DllImport("UnityOpenXR", EntryPoint = "NativeConfig_GetProcAddressPtr")]
+	internal static extern IntPtr GetProcAddressPtr([MarshalAs(UnmanagedType.I1)] bool loaderDefault);
 
-    [DllImport(Library, EntryPoint = "session_InitializeSession")]
-    [return: MarshalAs(UnmanagedType.U1)]
-    internal static extern bool InitializeSession();
+	[DllImport("UnityOpenXR", EntryPoint = "NativeConfig_SetProcAddressPtrAndLoadStage1")]
+	internal static extern void SetProcAddressPtrAndLoadStage1(IntPtr function);
 
-    [DllImport(Library, EntryPoint = "session_CreateSessionIfNeeded")]
-    [return: MarshalAs(UnmanagedType.U1)]
-    internal static extern bool CreateSessionIfNeeded();
+	[DllImport("UnityOpenXR", EntryPoint = "session_InitializeSession")]
+	[return: MarshalAs(UnmanagedType.U1)]
+	internal static extern bool InitializeSession();
 
-    [DllImport(Library, EntryPoint = "session_BeginSession")]
-    internal static extern void BeginSession();
+	[DllImport("UnityOpenXR", EntryPoint = "session_CreateSessionIfNeeded")]
+	[return: MarshalAs(UnmanagedType.U1)]
+	internal static extern bool CreateSessionIfNeeded();
 
-    [DllImport(Library, EntryPoint = "session_EndSession")]
-    internal static extern void EndSession();
+	[DllImport("UnityOpenXR", EntryPoint = "session_BeginSession")]
+	internal static extern void BeginSession();
 
-    [DllImport(Library, EntryPoint = "messagepump_PumpMessageLoop")]
-    internal static extern void PumpMessageLoop();
+	[DllImport("UnityOpenXR", EntryPoint = "session_EndSession")]
+	internal static extern void EndSession();
 
-    [DllImport(Library, EntryPoint = "unity_ext_RequestEnableExtensionString", CharSet = CharSet.Ansi)]
-    [return: MarshalAs(UnmanagedType.U1)]
-    internal static extern bool RequestEnableExtensionString(string extension);
+	[DllImport("UnityOpenXR", EntryPoint = "messagepump_PumpMessageLoop")]
+	internal static extern void PumpMessageLoop();
 
-    [DllImport(Library, EntryPoint = "OpenXRInputProvider_GetXRSession")]
-    [return: MarshalAs(UnmanagedType.U1)]
-    internal static extern bool GetXrSession(out ulong session);
+	[DllImport("UnityOpenXR", CharSet = CharSet.Ansi, EntryPoint = "unity_ext_RequestEnableExtensionString")]
+	[return: MarshalAs(UnmanagedType.U1)]
+	internal static extern bool RequestEnableExtensionString(string extension);
 
-    [DllImport(Library, EntryPoint = "OpenXRInputProvider_GetAppSpace")]
-    [return: MarshalAs(UnmanagedType.U1)]
-    internal static extern bool GetAppSpace(out ulong space);
+	[DllImport("UnityOpenXR", EntryPoint = "OpenXRInputProvider_GetXRSession")]
+	[return: MarshalAs(UnmanagedType.U1)]
+	internal static extern bool GetXrSession(out ulong session);
 
-    [DllImport(Library, EntryPoint = "unity_ext_IsExtensionEnabled", CharSet = CharSet.Ansi)]
-    [return: MarshalAs(UnmanagedType.U1)]
-    internal static extern bool IsExtensionEnabled(string extension);
+	[DllImport("UnityOpenXR", EntryPoint = "OpenXRInputProvider_GetAppSpace")]
+	[return: MarshalAs(UnmanagedType.U1)]
+	internal static extern bool GetAppSpace(out ulong space);
 
-    [DllImport(Library, EntryPoint = "NativeConfig_IsSessionFocused")]
-    [return: MarshalAs(UnmanagedType.U1)]
-    internal static extern bool IsSessionFocused();
+	[DllImport("UnityOpenXR", CharSet = CharSet.Ansi, EntryPoint = "unity_ext_IsExtensionEnabled")]
+	[return: MarshalAs(UnmanagedType.U1)]
+	internal static extern bool IsExtensionEnabled(string extension);
 
-    [DllImport(Library, EntryPoint = "NativeConfig_GetRuntimeName", CharSet = CharSet.Ansi)]
-    [return: MarshalAs(UnmanagedType.U1)]
-    internal static extern bool GetRuntimeName(out IntPtr runtimeName);
+	[DllImport("UnityOpenXR", EntryPoint = "NativeConfig_IsSessionFocused")]
+	[return: MarshalAs(UnmanagedType.U1)]
+	internal static extern bool IsSessionFocused();
 
-    // ---- render settings (OpenXRSettings.ApplyRenderSettings) --------------
+	[DllImport("UnityOpenXR", CharSet = CharSet.Ansi, EntryPoint = "NativeConfig_GetRuntimeName")]
+	[return: MarshalAs(UnmanagedType.U1)]
+	internal static extern bool GetRuntimeName(out IntPtr runtimeName);
 
-    [DllImport(Library, EntryPoint = "NativeConfig_SetRenderMode")]
-    internal static extern void SetRenderMode(RenderMode renderMode);
+	[DllImport("UnityOpenXR", EntryPoint = "NativeConfig_SetRenderMode")]
+	internal static extern void SetRenderMode(RenderMode renderMode);
 
-    [DllImport(Library, EntryPoint = "NativeConfig_GetRenderMode")]
-    internal static extern RenderMode GetRenderMode();
+	[DllImport("UnityOpenXR", EntryPoint = "NativeConfig_GetRenderMode")]
+	internal static extern RenderMode GetRenderMode();
 
-    [DllImport(Library, EntryPoint = "NativeConfig_SetLatencyOptimization")]
-    internal static extern void SetLatencyOptimization(LatencyOptimization latencyOptimization);
+	[DllImport("UnityOpenXR", EntryPoint = "NativeConfig_SetLatencyOptimization")]
+	internal static extern void SetLatencyOptimization(LatencyOptimization latencyOptimization);
 
-    [DllImport(Library, EntryPoint = "NativeConfig_SetDepthSubmissionMode")]
-    internal static extern void SetDepthSubmissionMode(int depthSubmissionMode);
+	[DllImport("UnityOpenXR", EntryPoint = "NativeConfig_SetDepthSubmissionMode")]
+	internal static extern void SetDepthSubmissionMode(int depthSubmissionMode);
 
-    [DllImport(Library, EntryPoint = "NativeConfig_SetSymmetricProjection")]
-    internal static extern void SetSymmetricProjection([MarshalAs(UnmanagedType.I1)] bool enabled);
+	[DllImport("UnityOpenXR", EntryPoint = "NativeConfig_SetSymmetricProjection")]
+	internal static extern void SetSymmetricProjection([MarshalAs(UnmanagedType.I1)] bool enabled);
 
-    [DllImport(Library, EntryPoint = "NativeConfig_SetOptimizeBufferDiscards")]
-    internal static extern void SetOptimizeBufferDiscards([MarshalAs(UnmanagedType.I1)] bool enabled);
+	[DllImport("UnityOpenXR", EntryPoint = "NativeConfig_SetOptimizeBufferDiscards")]
+	internal static extern void SetOptimizeBufferDiscards([MarshalAs(UnmanagedType.I1)] bool enabled);
 
-    // ---- interaction profiles ---------------------------------------------
+	[DllImport("UnityOpenXR", EntryPoint = "Internal_StringToPath")]
+	[return: MarshalAs(UnmanagedType.U1)]
+	internal static extern bool StringToPath([MarshalAs(UnmanagedType.LPStr)] string path, out ulong pathId);
 
-    [DllImport(Library, EntryPoint = "Internal_StringToPath")]
-    [return: MarshalAs(UnmanagedType.U1)]
-    internal static extern bool StringToPath([MarshalAs(UnmanagedType.LPStr)] string path, out ulong pathId);
+	[DllImport("UnityOpenXR", EntryPoint = "Internal_GetCurrentInteractionProfile")]
+	[return: MarshalAs(UnmanagedType.U1)]
+	internal static extern bool GetCurrentInteractionProfile(ulong pathId, out ulong interactionProfile);
 
-    [DllImport(Library, EntryPoint = "Internal_GetCurrentInteractionProfile")]
-    [return: MarshalAs(UnmanagedType.U1)]
-    internal static extern bool GetCurrentInteractionProfile(ulong pathId, out ulong interactionProfile);
+	[DllImport("UnityOpenXR", CharSet = CharSet.Ansi, EntryPoint = "OpenXRInputProvider_RegisterDeviceDefinition")]
+	internal static extern ulong RegisterDeviceDefinition(string userPath, string interactionProfile, [MarshalAs(UnmanagedType.I1)] bool isAdditive, uint characteristics, string name, string manufacturer, string serialNumber);
 
-    // ---- input provider (input/OpenXRInput.cs) ----------------------------
+	[DllImport("UnityOpenXR", CharSet = CharSet.Ansi, EntryPoint = "OpenXRInputProvider_CreateActionSet")]
+	internal static extern ulong CreateActionSet(string name, string localizedName, SerializedGuid guid);
 
-    [StructLayout(LayoutKind.Explicit)]
-    internal struct SerializedGuid
-    {
-        [FieldOffset(0)] public ulong Low;
-        [FieldOffset(8)] public ulong High;
-    }
+	[DllImport("UnityOpenXR", CharSet = CharSet.Ansi, EntryPoint = "OpenXRInputProvider_CreateAction")]
+	internal static extern ulong CreateAction(ulong actionSetId, string name, string localizedName, uint actionType, SerializedGuid guid, string[] userPaths, uint userPathCount, [MarshalAs(UnmanagedType.I1)] bool isAdditive, string[]? usages, uint usageCount);
 
-    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Ansi)]
-    internal struct SerializedBinding
-    {
-        public ulong ActionId;
-        public string Path;
-    }
+	[DllImport("UnityOpenXR", CharSet = CharSet.Ansi, EntryPoint = "OpenXRInputProvider_SuggestBindings")]
+	[return: MarshalAs(UnmanagedType.U1)]
+	internal static extern bool SuggestBindings(string interactionProfile, SerializedBinding[] serializedBindings, uint serializedBindingCount);
 
-    [DllImport(Library, EntryPoint = "OpenXRInputProvider_RegisterDeviceDefinition", CharSet = CharSet.Ansi)]
-    internal static extern ulong RegisterDeviceDefinition(string userPath, string interactionProfile,
-        [MarshalAs(UnmanagedType.I1)] bool isAdditive, uint characteristics, string name,
-        string manufacturer, string serialNumber);
+	[DllImport("UnityOpenXR", EntryPoint = "OpenXRInputProvider_AttachActionSets")]
+	[return: MarshalAs(UnmanagedType.U1)]
+	internal static extern bool AttachActionSets();
 
-    [DllImport(Library, EntryPoint = "OpenXRInputProvider_CreateActionSet", CharSet = CharSet.Ansi)]
-    internal static extern ulong CreateActionSet(string name, string localizedName, SerializedGuid guid);
+	[DllImport("UnityOpenXR", CallingConvention = CallingConvention.Cdecl, EntryPoint = "OpenXRInputProvider_SendHapticImpulseNoISX")]
+	internal static extern void SendHapticImpulse(uint deviceId, float amplitude, float frequency, float duration);
 
-    [DllImport(Library, EntryPoint = "OpenXRInputProvider_CreateAction", CharSet = CharSet.Ansi)]
-    internal static extern ulong CreateAction(ulong actionSetId, string name, string localizedName,
-        uint actionType, SerializedGuid guid, string[] userPaths, uint userPathCount,
-        [MarshalAs(UnmanagedType.I1)] bool isAdditive, string[]? usages, uint usageCount);
-
-    [DllImport(Library, EntryPoint = "OpenXRInputProvider_SuggestBindings", CharSet = CharSet.Ansi)]
-    [return: MarshalAs(UnmanagedType.U1)]
-    internal static extern bool SuggestBindings(string interactionProfile,
-        SerializedBinding[] serializedBindings, uint serializedBindingCount);
-
-    [DllImport(Library, EntryPoint = "OpenXRInputProvider_AttachActionSets")]
-    [return: MarshalAs(UnmanagedType.U1)]
-    internal static extern bool AttachActionSets();
-
-    [DllImport(Library, EntryPoint = "OpenXRInputProvider_SendHapticImpulseNoISX",
-        CallingConvention = CallingConvention.Cdecl)]
-    internal static extern void SendHapticImpulse(uint deviceId, float amplitude, float frequency, float duration);
-
-    [DllImport(Library, EntryPoint = "OpenXRInputProvider_StopHapticsNoISX",
-        CallingConvention = CallingConvention.Cdecl)]
-    internal static extern void StopHaptics(uint deviceId);
+	[DllImport("UnityOpenXR", CallingConvention = CallingConvention.Cdecl, EntryPoint = "OpenXRInputProvider_StopHapticsNoISX")]
+	internal static extern void StopHaptics(uint deviceId);
 }

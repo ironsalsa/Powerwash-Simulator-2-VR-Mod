@@ -9,12 +9,13 @@
     <TargetFramework>net6.0</TargetFramework>
     <PlatformTarget>x64</PlatformTarget>
     <LangVersion>11</LangVersion>
-    <Nullable>enable</Nullable>
+    <Nullable>disable</Nullable>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <Optimize>true</Optimize>
     <DebugType>embedded</DebugType>
     <PathMap>$(MSBuildProjectDirectory)=./</PathMap>
-    <Version>2.0</Version>
+    <Version>2.1</Version>
+    <GenerateAssemblyInfo>false</GenerateAssemblyInfo>
     <GenerateDocumentationFile>false</GenerateDocumentationFile>
     <GamePath Condition="'$(GamePath)' == ''">C:\Program Files (x86)\Steam\steamapps\common\PowerWash Simulator 2</GamePath>
     <ML>$(GamePath)\MelonLoader\net6</ML>
@@ -30,6 +31,8 @@
     <Reference Include="$(ML)\Il2CppInterop.Common.dll" Private="false" />
     <Reference Include="$(ML)\Il2CppInterop.Runtime.dll" Private="false" />
     <Reference Include="$(ML)\MelonLoader.dll" Private="false" />
+    <Reference Include="$(ML)\Newtonsoft.Json.dll" Private="false" />
+    <Reference Include="$(Interop)\UnityEngine.UnityWebRequestModule.dll" Private="false" />
     <Reference Include="$(Interop)\Il2CppFuturLab.PW2.Core.dll" Private="false" />
     <Reference Include="$(Interop)\Il2CppFuturLab.PW2.GFX.dll" Private="false" />
     <Reference Include="$(Interop)\Il2CppFuturLab.PW2.GameContent.dll" Private="false" />

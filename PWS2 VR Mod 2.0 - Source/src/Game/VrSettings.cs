@@ -1,1927 +1,2328 @@
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
+using System.Linq;
+using System.Runtime.InteropServices;
+using System.Text.RegularExpressions;
 using Il2CppFuturLab;
 using Il2CppFuturLab.PW2;
 using Il2CppFuturLab.PW2.UI;
 using Il2CppFuturLab.Settings;
 using Il2CppInterop.Runtime;
 using Il2CppInterop.Runtime.InteropTypes.Arrays;
-using MelonLoader;
+using Il2CppSystem;
+using Il2CppSystem.Collections;
+using Il2CppSystem.Collections.Generic;
 using Il2CppTMPro;
-using System.Linq;
-using System.Runtime.InteropServices;
+using MelonLoader;
+using MelonLoader.Utils;
 using UnityEngine;
-using SettingData = Il2CppSystem.Collections.Generic.Dictionary<Il2CppFuturLab.Settings.SettingType, Il2CppSystem.Object>;
+using UnityEngine.Localization.Components;
+using UnityEngine.UI;
 
 namespace PowerWashVR.Game;
 
-// The game's own settings screen, made the VR settings screen.
-//
-//  - VR VIDEO: every video setting is the VR one while VR runs, kept in
-//    UserData/PowerWashVR/VrVideoSettings.txt (Medium on the first run, VSync
-//    always off, no exclusive full screen).
-//  - GAMEPLAY: its settings are kept in VrGameplaySettings.txt (the first run
-//    starts from the values you had), and the tab shows only Vibration
-//    Intensity (the game's gamepad vibration setting: Normal, Light, Off),
-//    which scales the controllers' vibration.
-//  - VR CONTROLS: only a Left Handed toggle (the mod's own row).
-//
-// The game's settings file is never written in VR: its one settings write
-// (SettingsSaveManager.TrySave(string), patched) is skipped while VR runs,
-// while the game closes after VR, and for a few seconds after VR stops. VR's
-// values live only in the mod's own files (VrVideoSettings.txt,
-// VrGameplaySettings.txt), and the game's file keeps exactly your own
-// settings, crash or not. (Older versions' recovery marker is still honoured
-// once by a flat start.)
 internal sealed class VrSettings
 {
-    internal static VrSettings? Current { get; private set; }
-
-    private readonly MelonLogger.Instance log;
-    private static readonly string Folder = Path.Combine(MelonLoader.Utils.MelonEnvironment.UserDataDirectory, "PowerWashVR");
-    private readonly string path = Path.Combine(Folder, "VrVideoSettings.txt");
-    private readonly string gameplayPath = Path.Combine(Folder, "VrGameplaySettings.txt");
-    private readonly string flatPath = Path.Combine(Folder, "FlatSettings.txt");
-    private readonly string markerPath = Path.Combine(Folder, "vr-settings-in-use.marker");
-    private readonly HashSet<SettingType> videoTypes = new();
-    private readonly HashSet<SettingType> gameplayTypes = new();
-
-    private SettingsManager? manager;
-    private SettingsSaveManager? saver;
-    private readonly HashSet<SettingType> owned = new();
-    private readonly Dictionary<SettingType, Il2CppSystem.Object?> flat = new();
-
-    private bool active;
-    private float nextTry, nextPoll, nextLabels, valuesLogAt = -1f;
-    private int failures;
-    private int vsyncChecks;
-    private string lastPipeline = "";
-
-    // Set while the VR values are put in place (the render scale may change then).
-    internal static bool Applying;
-    private float loggedRenderScale = -1f;
-    private int loggedResolutionSkips;
-
-    internal VrSettings(MelonLogger.Instance log)
-    {
-        this.log = log;
-        // 1.0.16 saved VR values as the game's own: once, the game's settings
-        // are put back from FlatSettings.txt (your own values from before).
-        try
-        {
-            // 2.0.1 and older: a settings save on the way out could keep VR's
-            // values as the game's own. Once, the flat values are put back.
-            var done202 = Path.Combine(Folder, "flat-repair-2.0.2.done");
-            if (!File.Exists(done202))
-            {
-                Directory.CreateDirectory(Folder);
-                if (File.Exists(flatPath))
-                {
-                    File.WriteAllText(markerPath, "2.0.2 repair");
-                    log.Msg("settings: your own (non-VR) settings will be put back once from FlatSettings.txt");
-                }
-
-                File.WriteAllText(done202, DateTime.Now.ToString("s"));
-            }
-
-            var done = Path.Combine(Folder, "flat-repair-1.0.17.done");
-            if (!File.Exists(done))
-            {
-                Directory.CreateDirectory(Folder);
-                if (File.Exists(flatPath))
-                {
-                    File.WriteAllText(markerPath, "1.0.17 repair");
-                    log.Msg("settings: your own (non-VR) settings will be put back once from FlatSettings.txt");
-                }
-
-                File.WriteAllText(done, DateTime.Now.ToString("s"));
-            }
-        }
-        catch
-        {
-            // Nothing to repair.
-        }
-    }
-
-    internal bool Active => active;
-
-    internal void Update(GameState state, Settings settings, bool vr)
-    {
-        if (!vr)
-        {
-            if (active)
-                End();
-            return;
-        }
-
-        var now = Time.unscaledTime;
-        if (!active)
-        {
-            if (now >= nextTry && failures < 30)
-            {
-                nextTry = now + 1f;
-                Begin(state, settings);
-            }
-
-            return;
-        }
-
-        if (valuesLogAt > 0f && now >= valuesLogAt)
-        {
-            valuesLogAt = -1f;
-            LogValues("VR values in effect");
-        }
-
-        // The Left Handed row drives the mod's own setting; the window never
-        // goes exclusive full screen.
-        if (now >= nextPoll)
-        {
-            nextPoll = now + 0.25f;
-            this.settings = settings;
-            PollRows();
-            GuardWindowMode();
-            ReadVibration();
-            if (Patches.DataLogKinds.Length > 0)
-            {
-                log.Msg($"settings: the game saved its settings in VR (its settings log line skipped); value classes: {Patches.DataLogKinds}");
-                Patches.DataLogKinds = "";
-            }
-
-            if (Patches.ResolutionSkips != loggedResolutionSkips)
-            {
-                loggedResolutionSkips = Patches.ResolutionSkips;
-                if (loggedResolutionSkips <= 10)
-                    log.Msg($"settings: the game set the window resolution; left alone in VR ({loggedResolutionSkips} so far)");
-            }
-
-            if (Patches.DeferredRenderScale >= 0f && Patches.DeferredRenderScale != loggedRenderScale)
-            {
-                loggedRenderScale = Patches.DeferredRenderScale;
-                log.Msg($"settings: render scale {loggedRenderScale:0.##} kept for the next start (changing it in VR crashes the game)");
-            }
-
-            if (Patches.PipelineApplied != lastPipeline)
-            {
-                lastPipeline = Patches.PipelineApplied;
-                log.Msg($"settings: graphics applied in place (no pipeline swap in VR): {lastPipeline}");
-            }
-            if (++vsyncChecks % 8 == 0)
-                VSyncOff();
-            if (vsyncChecks % 8 == 4 && state.InSettings && manager is not null)
-                WriteVr(manager.m_settingData);
-            if (state.InSettings)
-                HideFullscreenItem();
-        }
-
-        if (state.InSettings && now >= nextLabels)
-        {
-            nextLabels = now + 0.5f;
-            Relabel(settings);
-        }
-
-    }
-
-    // Set once the game is closing: VR's values are not put in place again
-    // (the game still runs frames while it quits), and every settings write
-    // from then on is given the flat values.
-    internal static bool Quitting { get; private set; }
-    internal static VrSettings? Last { get; private set; }
-    private static float endedAt = -100f;
-
-    // While VR's values are in the game's memory, while closing after a VR
-    // session, and for a few seconds after VR stops (a save already on its
-    // way with VR's values), the game's settings file is left alone.
-    internal static bool KeepsGameFileClosed =>
-        Patches.VrActive || Applying || (Current is not null && Current.active) || (Quitting && Last is not null)
-        || Time.unscaledTime - endedAt < 5f;
-
-    // VR's values into the mod's own files.
-    internal void SaveVr()
-    {
-        if (active && manager is not null)
-            WriteVr(manager.m_settingData);
-    }
-
-    private void Begin(GameState state, Settings settings)
-    {
-        if (Quitting)
-            return;
-        try
-        {
-            // Not while the game is still starting up or loading: its
-            // systems that apply settings may not be ready yet.
-            var name = state.StateName;
-            if (name.Length == 0 || name.Contains("Splash", StringComparison.Ordinal) || name.Contains("Loading", StringComparison.Ordinal))
-                return;
-
-            var current = state.Viewport?.CurrentState;
-            var found = current?.SettingsManager;
-            if (found is null || !found.Initialized)
-                return;
-
-            manager = found;
-            saver = found.m_settingsSaveManager?.TryCast<SettingsSaveManager>();
-            if (saver is null)
-            {
-                failures++;
-                log.Warning("settings: the game's settings saver was not found; VR video settings are not separated");
-                return;
-            }
-
-            owned.Clear();
-            flat.Clear();
-            videoTypes.Clear();
-            gameplayTypes.Clear();
-            var manifest = found.Manifest;
-            if (manifest.TryGetSettingsCollectionForScreenType(SettingsCollectionType.Video, out var video) && video is not null)
-            {
-                foreach (var setting in video.Settings)
-                {
-                    if (setting is not null && setting != null)
-                        videoTypes.Add(setting.Type);
-                }
-            }
-
-            if (manifest.TryGetSettingsCollectionForScreenType(SettingsCollectionType.Gameplay, out var gameplay) && gameplay is not null)
-            {
-                var names = new List<string>();
-                foreach (var setting in gameplay.Settings)
-                {
-                    if (setting is null || setting == null)
-                        continue;
-                    gameplayTypes.Add(setting.Type);
-                    names.Add(setting.Type.ToString());
-                }
-
-                log.Msg($"settings: gameplay tab has {string.Join(", ", names)}");
-            }
-
-            gameplayTypes.Add(SettingType.GamepadVibration);
-            owned.UnionWith(videoTypes);
-            owned.UnionWith(gameplayTypes);
-
-            if (manifest.TryGetSettingsCollectionForScreenType(SettingsCollectionType.Controls, out var controls) && controls is not null)
-            {
-                var names = new List<string>();
-                foreach (var setting in controls.Settings)
-                {
-                    if (setting is not null && setting != null)
-                        names.Add($"{setting.Type}{(setting.Exposed ? "" : " (hidden)")}");
-                }
-
-                log.Msg($"settings: controls tab has {string.Join(", ", names)}");
-            }
-
-            var data = found.m_settingData;
-            LearnClasses(data);
-            foreach (var type in owned)
-                flat[type] = data.TryGetValue(type, out var value) ? value : null;
-
-            // A marker left behind means the last VR session never put the
-            // flat values back: what the game holds now is VR's, and the flat
-            // values are the ones in the file.
-            if (File.Exists(markerPath) && File.Exists(flatPath))
-            {
-                var recovered = 0;
-                foreach (var (type, text) in ReadLines(flatPath))
-                {
-                    if (owned.Contains(type) && Parse(type, text) is { } value)
-                    {
-                        flat[type] = value;
-                        recovered++;
-                    }
-                }
-
-                log.Msg($"settings: the last VR session did not finish; {recovered} flat value(s) taken from {Path.GetFileName(flatPath)}");
-                // The game's own file is put right once, before VR's values
-                // go in (an older version left VR's values in it).
-                try
-                {
-                    foreach (var (type, value) in flat)
-                    {
-                        if (value is not null)
-                            Set(type, value);
-                    }
-
-                    if (Patches.SaveToGameFile(saver!, data))
-                    {
-                        File.Delete(markerPath);
-                        log.Msg("settings: your own settings written back to the game's settings file");
-                    }
-                }
-                catch (Exception exception)
-                {
-                    log.Warning($"settings: your own settings not written back ({exception.GetType().Name}); a flat start will try again");
-                }
-            }
-            else
-            {
-                Directory.CreateDirectory(Folder);
-                File.WriteAllLines(flatPath, Lines(flat.Where(entry => entry.Value is not null)
-                    .Select(entry => (entry.Key, entry.Value!)), null));
-            }
-
-            // The game's settings file is not written while VR runs, so no
-            // marker is needed; one left by an older version stays until a
-            // flat start has put your settings back from FlatSettings.txt.
-            LogValues("flat values kept for playing without VR");
-
-            // The VR values: last time's, or the first-run defaults.
-            var loaded = 0;
-            // Files from before the Medium defaults (they held a copy of the
-            // flat settings) are started over.
-            Applying = true;
-            if (File.Exists(path) && File.ReadLines(path).FirstOrDefault() == FileHeader)
-            {
-                // One "Setting=Value" per line, each value rebuilt as the
-                // type the game holds for that setting.
-                foreach (var (type, text) in ReadLines(path))
-                {
-                    if (videoTypes.Contains(type) && SetText(type, text))
-                        loaded++;
-                }
-
-                log.Msg($"settings: {loaded} VR setting(s) loaded from {Path.GetFileName(path)}");
-            }
-            else
-            {
-                Defaults();
-            }
-
-            // Gameplay: last time's VR values; the first run keeps the current
-            // ones (which are the defaults written below).
-            if (File.Exists(gameplayPath))
-            {
-                var gameplayLoaded = 0;
-                foreach (var (type, text) in ReadLines(gameplayPath))
-                {
-                    if (gameplayTypes.Contains(type) && SetText(type, text))
-                        gameplayLoaded++;
-                }
-
-                log.Msg($"settings: {gameplayLoaded} VR gameplay setting(s) loaded from {Path.GetFileName(gameplayPath)}");
-            }
-
-            // Never exclusive full screen or VSync in VR.
-            FixWindowMode();
-            GrassOff();
-            VSyncOff();
-            ReadVibration();
-            active = true;
-            Current = this;
-            Last = this;
-            valuesLogAt = Time.unscaledTime + 3f;
-            WriteVr(found.m_settingData);
-            Applying = false;
-            log.Msg($"settings: VR settings active ({owned.Count} setting(s) kept apart from the game's own)");
-        }
-        catch (Exception exception)
-        {
-            failures++;
-            log.Warning($"settings: VR settings not set up ({exception.GetType().Name}: {exception.Message})");
-            // Half applied: your own values go back in (memory only).
-            try
-            {
-                foreach (var (type, value) in flat)
-                {
-                    if (value is not null)
-                        Set(type, value);
-                }
-            }
-            catch
-            {
-            }
-
-            Applying = false;
-        }
-    }
-
-    // First run: the Medium quality preset and a borderless window.
-    private const string FileHeader = "# PowerWash VR video settings v2";
-
-    // First run: Medium wherever a setting has a Medium level (the quality
-    // preset itself is not an enum and only follows them), a few VR-minded
-    // choices, and the preset then reads Custom or Medium as the game decides.
-    private void Defaults()
-    {
-        var applied = new List<string>();
-        foreach (var type in owned)
-        {
-            if (type is SettingType.VideoQualityPreset or SettingType.Grass or SettingType.WindowMode)
-                continue;
-            var options = Options(type);
-            var medium = options.FirstOrDefault(value => value.Equals("Medium", StringComparison.OrdinalIgnoreCase))
-                ?? options.FirstOrDefault(value => value.Contains("Medium", StringComparison.OrdinalIgnoreCase));
-            if (medium is not null && SetNamed(type, medium))
-                applied.Add($"{type}={medium}");
-        }
-
-        // Anti-aliasing at Medium cost: 2x MSAA.
-        foreach (var (type, wanted) in new[] { (SettingType.MSAA, "2x"), (SettingType.AntiAliasing, "2x") })
-        {
-            var match = Options(type).FirstOrDefault(value => value.Contains(wanted, StringComparison.OrdinalIgnoreCase));
-            if (match is not null && SetNamed(type, match))
-                applied.Add($"{type}={match}");
-        }
-
-        try
-        {
-            manager!.m_settingData.TryGetValue(SettingType.VideoQualityPreset, out var preset);
-            log.Msg($"settings: first VR run, Medium defaults: {string.Join(", ", applied)} "
-                + $"(quality preset holds a {preset?.GetIl2CppType().FullName ?? "nothing"}, options [{string.Join(", ", Options(SettingType.VideoQualityPreset))}])");
-        }
-        catch
-        {
-            log.Msg($"settings: first VR run, Medium defaults: {string.Join(", ", applied)}");
-        }
-
-        var presetMedium = Options(SettingType.VideoQualityPreset).FirstOrDefault(value => value.Contains("Medium", StringComparison.OrdinalIgnoreCase));
-        if (presetMedium is not null)
-            SetNamed(SettingType.VideoQualityPreset, presetMedium);
-    }
-
-    private void FixWindowMode()
-    {
-        try
-        {
-            if (!manager!.m_settingData.TryGetValue(SettingType.WindowMode, out var value) || value is null)
-                return;
-            var text = value.ToString();
-            var options = Options(SettingType.WindowMode, unfiltered: true);
-            log.Msg($"settings: window mode \"{text}\", modes [{string.Join(", ", options)}]");
-            if (!text.Contains("Exclusive", StringComparison.OrdinalIgnoreCase))
-                return;
-
-            var borderless = options.FirstOrDefault(option => option.Contains("Borderless", StringComparison.OrdinalIgnoreCase)
-                    || option.Contains("FullScreenWindow", StringComparison.OrdinalIgnoreCase))
-                ?? options.FirstOrDefault(option => !option.Contains("Exclusive", StringComparison.OrdinalIgnoreCase));
-            if (borderless is not null && SetNamed(SettingType.WindowMode, borderless))
-                log.Msg($"settings: window mode changed to \"{borderless}\"");
-        }
-        catch (Exception exception)
-        {
-            log.Msg($"settings: window mode not checked ({exception.GetType().Name})");
-        }
-    }
-
-    // The game's shell grass only reaches one eye; its own quality switch
-    // turns it off (in the VR settings only).
-    private void GrassOff()
-    {
-        var options = Options(SettingType.Grass);
-        var off = options.FirstOrDefault(value => value.Equals("Off", StringComparison.OrdinalIgnoreCase))
-            ?? options.FirstOrDefault(value => value.Contains("Off", StringComparison.OrdinalIgnoreCase));
-        log.Msg($"settings: grass options [{string.Join(", ", options)}]");
-        if (off is not null && SetNamed(SettingType.Grass, off))
-            log.Msg($"settings: grass set to \"{off}\" for VR");
-    }
-
-    internal static bool UnfilteredOptions;
-
-    private void VSyncOff()
-    {
-        var options = Options(SettingType.VSync);
-        var off = options.FirstOrDefault(value => value.Equals("Off", StringComparison.OrdinalIgnoreCase));
-        if (off is not null && manager!.m_settingData.TryGetValue(SettingType.VSync, out var current) && current is not null
-            && current.ToString() != off && SetNamed(SettingType.VSync, off))
-            log.Msg("settings: VSync off for VR");
-    }
-
-    // Vibration Intensity: the game's gamepad vibration setting scales the
-    // controllers' vibration.
-    private string lastVibration = "";
-
-    private void ReadVibration()
-    {
-        try
-        {
-            if (!manager!.m_settingData.TryGetValue(SettingType.GamepadVibration, out var value) || value is null)
-                return;
-            var text = value.ToString();
-            if (text == lastVibration)
-                return;
-            lastVibration = text;
-            Haptics.UserScale = text.Contains("Off", StringComparison.OrdinalIgnoreCase) ? 0f
-                : text.Contains("Light", StringComparison.OrdinalIgnoreCase) || text.Contains("Low", StringComparison.OrdinalIgnoreCase) ? 0.5f
-                : 1f;
-            log.Msg($"settings: Vibration Intensity {text} (x{Haptics.UserScale:0.0})");
-        }
-        catch
-        {
-            // Read again shortly.
-        }
-    }
-
-    private void GuardWindowMode()
-    {
-        try
-        {
-            if (!manager!.m_settingData.TryGetValue(SettingType.WindowMode, out var value) || value is null)
-                return;
-            var text = value.ToString();
-            if (!text.Equals("Fullscreen", StringComparison.OrdinalIgnoreCase) && !text.Contains("Exclusive", StringComparison.OrdinalIgnoreCase))
-                return;
-            if (SetNamed(SettingType.WindowMode, "Borderless"))
-                log.Msg($"settings: window mode \"{text}\" is not used in VR; back to Borderless");
-        }
-        catch
-        {
-            // Checked again shortly.
-        }
-    }
-
-    // The window mode list keeps its entries (the game maps them by
-    // position), but the Fullscreen one is not shown.
-    private void HideFullscreenItem()
-    {
-        try
-        {
-            var items = UnityEngine.Object.FindObjectsOfType(Il2CppType.Of<UnityEngine.UI.Toggle>());
-            var seen = new List<string>();
-            for (var index = 0; items is not null && index < items.Length; index++)
-            {
-                var item = items[index]?.TryCast<UnityEngine.UI.Toggle>();
-                if (item is null || item == null || !item.name.StartsWith("Item ", StringComparison.Ordinal))
-                    continue;
-                var label = item.GetComponentInChildren<TextMeshProUGUI>(true);
-                var text = (label is null || label == null ? "" : label.text ?? "").Trim();
-                seen.Add($"{item.name}/{text}");
-                var name = item.name;
-                var full = text.Replace(" ", "").Equals("Fullscreen", StringComparison.OrdinalIgnoreCase)
-                    || name.Replace(" ", "").EndsWith(":Fullscreen", StringComparison.OrdinalIgnoreCase);
-                if (!full)
-                    continue;
-
-                // Collapsed rather than only switched off: the list may switch
-                // its items back on as it opens.
-                var rect = item.transform.TryCast<RectTransform>();
-                if (rect is not null && rect.localScale != Vector3.zero)
-                {
-                    rect.localScale = Vector3.zero;
-                    var layout = item.GetComponent<UnityEngine.UI.LayoutElement>() ?? item.gameObject.AddComponent<UnityEngine.UI.LayoutElement>();
-                    layout.ignoreLayout = true;
-                    item.interactable = false;
-                    if (fullscreenLogged++ < 3)
-                        log.Msg($"settings: Fullscreen entry \"{name}\" hidden");
-                }
-            }
-
-            if (seen.Count > 0 && itemListsLogged < 4)
-            {
-                var joined = string.Join(", ", seen);
-                if (joined != lastItems)
-                {
-                    lastItems = joined;
-                    itemListsLogged++;
-                    if (Diag.Verbose)
-                        log.Msg($"settings: open list items: {joined}");
-                }
-            }
-        }
-        catch (Exception exception)
-        {
-            if (fullscreenLogged++ < 3)
-                log.Msg($"settings: Fullscreen entry not hidden ({exception.GetType().Name}: {exception.Message})");
-        }
-    }
-
-    private int fullscreenLogged, itemListsLogged;
-    private string lastItems = "";
-
-    private string[] Options(SettingType type, bool unfiltered = false)
-    {
-        try
-        {
-            // Most of these settings hold an enum: its names are the options.
-            if (manager!.m_settingData.TryGetValue(type, out var current) && current is not null)
-            {
-                var valueType = current.GetIl2CppType();
-                if (valueType.IsEnum)
-                {
-                    var names = Il2CppSystem.Enum.GetNames(valueType);
-                    var enumNames = new string[names.Length];
-                    for (var index = 0; index < names.Length; index++)
-                        enumNames[index] = names[index] ?? "";
-                    return enumNames;
-                }
-            }
-
-            UnfilteredOptions = unfiltered;
-            if (!manager!.Manifest.TryGetValueProvider(type, out var provider, out _) || provider is null)
-                return Array.Empty<string>();
-            var data = provider.Data;
-            Il2CppStringArray? values = data?.TryCast<DropdownStrategy>()?.GetPresetDropdownValues()
-                ?? data?.TryCast<WindowModeDropdownStrategy>()?.GetPresetDropdownValues();
-            if (values is null)
-                return Array.Empty<string>();
-            var list = new string[values.Length];
-            for (var index = 0; index < values.Length; index++)
-                list[index] = values[index] ?? "";
-            return list;
-        }
-        catch
-        {
-            return Array.Empty<string>();
-        }
-        finally
-        {
-            UnfilteredOptions = false;
-        }
-    }
-
-    // A value of exactly the type the setting already holds: an enum by name,
-    // or a string. Anything else is refused - a value of the wrong type
-    // brings the game down when it applies or saves it.
-    private bool SetNamed(SettingType type, string name)
-    {
-        try
-        {
-            if (!manager!.m_settingData.TryGetValue(type, out var current) || current is null)
-            {
-                log.Msg($"settings: {type} has no value to match; left alone");
-                return false;
-            }
-
-            var valueType = current.GetIl2CppType();
-            Il2CppSystem.Object value;
-            if (valueType.IsEnum)
-                value = Il2CppSystem.Enum.Parse(valueType, name);
-            else if (valueType.FullName == "System.String")
-                value = Box(name);
-            else
-            {
-                log.Msg($"settings: {type} holds a {valueType.FullName}; left alone");
-                return false;
-            }
-
-            if (value is null || value.GetIl2CppType().FullName != valueType.FullName)
-                return false;
-            return Set(type, value);
-        }
-        catch (Exception exception)
-        {
-            log.Msg($"settings: {type} = {name} not set ({exception.GetType().Name}: {exception.Message})");
-            return false;
-        }
-    }
-
-    private bool Set(SettingType type, Il2CppSystem.Object value)
-    {
-        try
-        {
-            // Every value the mod hands the game is held for good (a value the
-            // game's settings were left holding after it was collected
-            // crashed the game's save).
-            KeepAlive.Add(value);
-            manager!.SetValue(new UpdatedSettingValue(type, value));
-            return true;
-        }
-        catch (Exception exception)
-        {
-            log.Msg($"settings: {type} not set ({exception.GetType().Name}: {exception.Message})");
-            return false;
-        }
-    }
-
-    private static bool Storable(Il2CppSystem.Object value)
-    {
-        var type = value.GetIl2CppType();
-        return type.IsEnum || type.FullName is "System.String" or "System.Int32" or "System.Single" or "System.Boolean";
-    }
-
-    private static string Text(Il2CppSystem.Object value)
-    {
-        var type = value.GetIl2CppType().FullName;
-        if (type == "System.Single")
-            return value.Unbox<float>().ToString("R", System.Globalization.CultureInfo.InvariantCulture);
-        if (type == "System.Int32")
-            return value.Unbox<int>().ToString(System.Globalization.CultureInfo.InvariantCulture);
-        if (type == "System.Boolean")
-            return value.Unbox<bool>() ? "True" : "False";
-        return value.ToString();
-    }
-
-    // A saved text value as an object of exactly the type the setting holds.
-    private Il2CppSystem.Object? Parse(SettingType type, string text)
-    {
-        try
-        {
-            if (!manager!.m_settingData.TryGetValue(type, out var current) || current is null)
-                return null;
-            var valueType = current.GetIl2CppType();
-            var name = valueType.FullName;
-            if (valueType.IsEnum)
-                return Il2CppSystem.Enum.Parse(valueType, text);
-            if (name == "System.String")
-                return Box(text);
-            if (name == "System.Int32" && int.TryParse(text, System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out var number))
-                return Boxed(ClassOf(current), number);
-            if (name == "System.Single" && float.TryParse(text, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var real))
-                return Boxed(ClassOf(current), BitConverter.SingleToInt32Bits(real));
-            if (name == "System.Boolean" && bool.TryParse(text, out var flag))
-                return Boxed(ClassOf(current), flag ? 1 : 0);
-        }
-        catch
-        {
-            // Not rebuildable.
-        }
-
-        return null;
-    }
-
-    // A saved text value, rebuilt as exactly the type the setting holds now.
-    private bool SetText(SettingType type, string text)
-    {
-        try
-        {
-            if (!manager!.m_settingData.TryGetValue(type, out var current) || current is null)
-                return false;
-            var valueType = current.GetIl2CppType();
-            var name = valueType.FullName;
-            Il2CppSystem.Object? value = null;
-            if (valueType.IsEnum || name == "System.String")
-                return SetNamed(type, text);
-            if (name == "System.Int32" && int.TryParse(text, System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out var number))
-                value = Boxed(ClassOf(current), number);
-            else if (name == "System.Single" && float.TryParse(text, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var real))
-                value = Boxed(ClassOf(current), BitConverter.SingleToInt32Bits(real));
-            else if (name == "System.Boolean" && bool.TryParse(text, out var flag))
-                value = Boxed(ClassOf(current), flag ? 1 : 0);
-            return value is not null && Set(type, value);
-        }
-        catch (Exception exception)
-        {
-            log.Msg($"settings: saved {type}={text} not applied ({exception.GetType().Name})");
-            return false;
-        }
-    }
-
-    // Boxed by the game's own runtime (as the game itself boxes them).
-    private static Il2CppSystem.Object BoxValue(int value) => Boxed(Il2CppClassPointerStore<Il2CppSystem.Int32>.NativeClassPtr, value);
-
-    // The class of the value the game holds: a rebuilt value is boxed as
-    // exactly that.
-    private static IntPtr ClassOf(Il2CppSystem.Object current) => IL2CPP.il2cpp_object_get_class(current.Pointer);
-
-    private static readonly List<Il2CppSystem.Object> KeepAlive = new();
-
-    // A setting type boxed by the game's runtime (for the IDictionary indexer).
-    private static readonly Dictionary<SettingType, Il2CppSystem.Object> keys = new();
-
-    private static Il2CppSystem.Object Key(SettingType type)
-    {
-        if (!keys.TryGetValue(type, out var key))
-        {
-            key = Il2CppSystem.Enum.ToObject(Il2CppInterop.Runtime.Il2CppType.Of<SettingType>(), (int)type);
-            keys[type] = key;
-        }
-
-        return key;
-    }
-
-    // The class pointers real setting values have (seen in the game's own
-    // settings before any VR value goes in).
-    private static readonly HashSet<IntPtr> goodClasses = new();
-    private int repairs;
-
-    // Just before the game serializes its settings (Patches): any value whose
-    // object no longer has a real class (a collected object) is replaced by
-    // your own value for that setting, so the save cannot crash on it.
-    internal void Repair(Il2CppSystem.Collections.Generic.Dictionary<SettingType, Il2CppSystem.Object> data)
-    {
-        var bad = new List<SettingType>();
-        foreach (var entry in data)
-        {
-            var value = entry.Value;
-            var klass = value is null || value.Pointer == IntPtr.Zero ? IntPtr.Zero : Marshal.ReadIntPtr(value.Pointer);
-            if (goodClasses.Count < 64 && !active && klass != IntPtr.Zero)
-                goodClasses.Add(klass);
-            else if (goodClasses.Count > 0 && value is not null && !goodClasses.Contains(klass))
-                bad.Add(entry.Key);
-        }
-
-        foreach (var type in bad)
-        {
-            var replacement = flat.TryGetValue(type, out var kept) && kept is not null && goodClasses.Contains(Marshal.ReadIntPtr(kept.Pointer)) ? kept : null;
-            if (repairs++ < 20)
-                log.Warning($"settings: {type}'s value was no longer a real object (class {Marshal.ReadIntPtr(data[type].Pointer):x}); "
-                    + (replacement is null ? "left as it was" : "your own value saved in its place"));
-            if (replacement is not null)
-                data.Cast<Il2CppSystem.Collections.IDictionary>()[Key(type)] = replacement;
-        }
-    }
-
-    // The game's own values, before VR: their classes are the real ones.
-    internal void LearnClasses(SettingData data)
-    {
-        foreach (var entry in data)
-        {
-            var value = entry.Value;
-            if (value is not null && value.Pointer != IntPtr.Zero)
-                goodClasses.Add(Marshal.ReadIntPtr(value.Pointer));
-        }
-    }
-
-    private static Il2CppSystem.Object Boxed(IntPtr klass, int bits)
-    {
-        var memory = Marshal.AllocHGlobal(8);
-        try
-        {
-            Marshal.WriteInt64(memory, 0);
-            Marshal.WriteInt32(memory, bits);
-            return new Il2CppSystem.Object(IL2CPP.il2cpp_value_box(klass, memory));
-        }
-        finally
-        {
-            Marshal.FreeHGlobal(memory);
-        }
-    }
-
-    private static Il2CppSystem.Object BoxValue(float value) =>
-        Boxed(Il2CppClassPointerStore<Il2CppSystem.Single>.NativeClassPtr, BitConverter.SingleToInt32Bits(value));
-
-    private bool SameType(SettingType type, Il2CppSystem.Object value)
-    {
-        if (!manager!.m_settingData.TryGetValue(type, out var current) || current is null)
-            return false;
-        var same = current.GetIl2CppType().FullName == value.GetIl2CppType().FullName;
-        if (!same)
-            log.Msg($"settings: saved {type} is a {value.GetIl2CppType().FullName}, the game holds a {current.GetIl2CppType().FullName}; skipped");
-        return same;
-    }
-
-    private static Il2CppSystem.Object Box(string value) => new(IL2CPP.ManagedStringToIl2Cpp(value));
-
-    private static Il2CppSystem.Object Box(bool value) => Boxed(Il2CppClassPointerStore<Il2CppSystem.Boolean>.NativeClassPtr, value ? 1 : 0);
-
-    // Called from the game's settings save (Patches): the VR values go to the
-    // VR file, and the game's own save gets a copy holding the flat values.
-    // Called around the game's settings save (Patches). Before: the VR values
-    // go to the VR file, and the entries the game is about to write are
-    // swapped, in place, for the flat values. After: the VR values go back.
-    // No new dictionary is made and no key is added or removed.
-    private readonly List<(SettingType Type, Il2CppSystem.Object Value)> swapped = new();
-
-    internal void BeforeGameSave(SettingData data)
-    {
-        swapped.Clear();
-        if (!active || data is null)
-            return;
-
-        try
-        {
-            WriteVr(data);
-            foreach (var type in owned)
-            {
-                if (!flat.TryGetValue(type, out var kept) || kept is null)
-                    continue;
-                if (!data.TryGetValue(type, out var current) || current is null)
-                    continue;
-                if (current.GetIl2CppType().FullName != kept.GetIl2CppType().FullName)
-                    continue;
-                swapped.Add((type, current));
-                data[type] = kept;
-            }
-
-            if (savesLogged++ < 5)
-                log.Msg($"settings: game saving its settings; {swapped.Count} VR setting(s) kept out of its save (in {Path.GetFileName(path)})");
-        }
-        catch (Exception exception)
-        {
-            log.Warning($"settings: save split failed ({exception.GetType().Name}: {exception.Message})");
-            AfterGameSave(data);
-        }
-    }
-
-    internal void AfterGameSave(SettingData data)
-    {
-        try
-        {
-            foreach (var (type, value) in swapped)
-                data[type] = value;
-        }
-        catch (Exception exception)
-        {
-            log.Warning($"settings: VR values not put back after the save ({exception.GetType().Name})");
-        }
-
-        swapped.Clear();
-    }
-
-    private int savesLogged;
-
-    // The JSON the game would save, with your own values in place of the VR
-    // ones (a copy; the game's live settings are not touched). Also writes
-    // the VR values to the mod's files.
-    // The JSON the game is about to save (its VR values), with your own
-    // values written in, as text: nothing is written into the game's
-    // dictionaries (writing boxed numbers into them from here stored them
-    // broken, which crashed the game's later saves).
-    internal bool FlatJson(SettingsSaveManager save, string vrJson, out string json)
-    {
-        json = "";
-        if (manager is null || string.IsNullOrEmpty(vrJson))
-            return false;
-        var data = manager.m_settingData;
-        // Only while VR's values are the game's (after VR stopped the game
-        // holds the flat ones, which must not become VR's).
-        if (data is not null && active)
-            WriteVr(data);
-        var text = vrJson;
-        var replaced = 0;
-        var missing = 0;
-        foreach (var type in owned)
-        {
-            if (!flat.TryGetValue(type, out var kept) || kept is null || !Storable(kept))
-                continue;
-            var value = JsonValue(kept);
-            var pattern = "\"" + type + "\"\\s*:\\s*(\"(?:[^\"\\\\]|\\\\.)*\"|[^,}\\]]+)";
-            var regex = new System.Text.RegularExpressions.Regex(pattern);
-            var match = regex.Match(text);
-            if (!match.Success)
-            {
-                missing++;
-                continue;
-            }
-
-            var group = match.Groups[1];
-            text = text.Substring(0, group.Index) + value + text.Substring(group.Index + group.Length);
-            replaced++;
-        }
-
-        json = text;
-        if (savesLogged++ < 5)
-            log.Msg($"settings: the game saved its settings; {replaced} value(s) written as your own (non-VR) ones"
-                + (missing > 0 ? $", {missing} not in its save" : "") + $", VR values kept in {Path.GetFileName(path)}");
-        return replaced > 0 || missing == 0;
-    }
-
-    // A value as the game's JSON writes it.
-    private static string JsonValue(Il2CppSystem.Object value)
-    {
-        var type = value.GetIl2CppType();
-        var name = type.FullName;
-        if (name == "System.Boolean")
-            return value.Unbox<bool>() ? "true" : "false";
-        if (name == "System.Int32")
-            return value.Unbox<int>().ToString(System.Globalization.CultureInfo.InvariantCulture);
-        if (name == "System.Single")
-        {
-            var number = value.Unbox<float>().ToString("R", System.Globalization.CultureInfo.InvariantCulture);
-            return number.Contains('.') || number.Contains('E') ? number : number + ".0";
-        }
-
-        var textValue = Text(value);
-        return "\"" + textValue.Replace("\\", "\\\\").Replace("\"", "\\\"") + "\"";
-    }
-
-    private string lastWritten = "";
-
-    private readonly Dictionary<SettingType, string> lastValues = new();
-    private int changeLogs;
-
-    private void WriteVr(SettingData data)
-    {
-        try
-        {
-            // Plain text, not the game's serializer: only values whose type
-            // can be rebuilt exactly are kept (enums, numbers, switches, text).
-            var video = new List<(SettingType, Il2CppSystem.Object)>();
-            var gameplay = new List<(SettingType, Il2CppSystem.Object)>();
-            foreach (var type in owned)
-            {
-                if (!data.TryGetValue(type, out var value) || value is null)
-                    continue;
-                (videoTypes.Contains(type) ? video : gameplay).Add((type, value));
-            }
-
-            // Each VR value that changed since the last write is logged, so
-            // a setting that does not stick can be seen.
-            foreach (var (type, value) in video.Concat(gameplay))
-            {
-                string now;
-                try
-                {
-                    now = Text(value);
-                }
-                catch
-                {
-                    continue;
-                }
-
-                if (Diag.Verbose && lastValues.TryGetValue(type, out var before) && before != now && changeLogs++ < 200)
-                    log.Msg($"settings: VR {type} {before} -> {now}");
-                lastValues[type] = now;
-            }
-
-            var videoLines = Lines(video, FileHeader);
-            var gameplayLines = Lines(gameplay, "# PowerWash VR gameplay settings v1");
-            var all = string.Join("\n", videoLines) + "\n" + string.Join("\n", gameplayLines);
-            if (all == lastWritten)
-                return;
-            lastWritten = all;
-
-            Directory.CreateDirectory(Folder);
-            File.WriteAllLines(path, videoLines);
-            File.WriteAllLines(gameplayPath, gameplayLines);
-        }
-        catch (Exception exception)
-        {
-            log.Msg($"settings: VR settings files not written ({exception.GetType().Name}: {exception.Message})");
-        }
-    }
-
-    private static List<string> Lines(IEnumerable<(SettingType Type, Il2CppSystem.Object Value)> values, string? header)
-    {
-        var lines = new List<string>();
-        if (header is not null)
-            lines.Add(header);
-        foreach (var (type, value) in values)
-        {
-            if (Storable(value))
-                lines.Add($"{type}={Text(value)}");
-        }
-
-        return lines;
-    }
-
-    private static IEnumerable<(SettingType Type, string Text)> ReadLines(string file)
-    {
-        foreach (var line in File.ReadAllLines(file))
-        {
-            var split = line.IndexOf('=');
-            if (split <= 0 || line.StartsWith('#') || !Enum.TryParse<SettingType>(line[..split].Trim(), out var type))
-                continue;
-            yield return (type, line[(split + 1)..].Trim());
-        }
-    }
-
-    // Playing without VR (no SteamVR, or VR did not start) after a VR session
-    // that never finished: the game holds VR's values, so the flat ones are
-    // put back from FlatSettings.txt and saved. Checked once a second until
-    // the game's settings are up; true once nothing is left to do.
-    private bool flatRecovered;
-
-    internal bool RecoverFlat()
-    {
-        if (flatRecovered || active)
-            return true;
-        if (!File.Exists(markerPath) || !File.Exists(flatPath))
-        {
-            flatRecovered = true;
-            return true;
-        }
-
-        try
-        {
-            var found = Il2CppFuturLab.PW2.PwsScreenManager.Instance?.MainViewport?.CurrentState?.SettingsManager;
-            if (found is null || !found.Initialized)
-                return false;
-            var save = found.m_settingsSaveManager?.TryCast<SettingsSaveManager>();
-            if (save is null)
-                return false;
-
-            manager = found;
-            var restored = 0;
-            foreach (var (type, text) in ReadLines(flatPath))
-            {
-                if (Parse(type, text) is { } value && Set(type, value))
-                    restored++;
-            }
-
-            var saved = save.TrySave(found.m_settingData);
-            if (saved)
-                File.Delete(markerPath);
-            manager = null;
-            flatRecovered = true;
-            log.Msg($"settings: the last VR session did not finish; {restored} of your own setting(s) put back from "
-                + $"{Path.GetFileName(flatPath)}{(saved ? " and saved" : " (not saved; tried again next start)")}");
-        }
-        catch (Exception exception)
-        {
-            flatRecovered = true;
-            manager = null;
-            log.Warning($"settings: your own settings not recovered ({exception.GetType().Name}: {exception.Message})");
-        }
-
-        return true;
-    }
-
-    // VR stopped, or the game is quitting: the flat values go back and the
-    // game saves them, so its own settings are what they were.
-    internal void Shutdown()
-    {
-        Quitting = true;
-        if (active)
-            End();
-    }
-
-    private void End()
-    {
-        // From here on (the flat values going back in may make the game
-        // save) the game's file stays closed for a few seconds.
-        endedAt = Time.unscaledTime;
-        active = false;
-        Current = null;
-        if (manager is null)
-            return;
-
-        try
-        {
-            WriteVr(manager.m_settingData);
-            foreach (var (type, value) in flat)
-            {
-                if (value is not null)
-                    Set(type, value);
-            }
-
-            endedAt = Time.unscaledTime;
-            // In memory only: the game's file was never changed.
-            log.Msg("settings: VR stopped; the game's own settings are back in place (its settings file was not written in VR)");
-        }
-        catch (Exception exception)
-        {
-            log.Warning($"settings: flat settings not restored ({exception.GetType().Name})");
-        }
-    }
-
-    private void LogValues(string title)
-    {
-        try
-        {
-            var data = manager!.m_settingData;
-            var parts = new List<string>();
-            foreach (var type in owned)
-                parts.Add($"{type}={(data.TryGetValue(type, out var value) && value is not null ? value.ToString() : "-")}");
-            log.Msg($"settings: {title}: {string.Join(", ", parts)}");
-        }
-        catch
-        {
-            // Diagnostics only.
-        }
-    }
-
-    // The tab names and the Left Handed row label. The game localizes them,
-    // so its localizer is switched off on the renamed texts.
-    private void Relabel(Settings settings)
-    {
-        try
-        {
-            var tabs = UnityEngine.Object.FindObjectsOfType(Il2CppType.Of<TabButton>());
-            for (var index = 0; tabs is not null && index < tabs.Length; index++)
-            {
-                var tab = tabs[index]?.TryCast<TabButton>();
-                var text = tab?.m_text;
-                if (tab is null || text is null || text == null)
-                    continue;
-                var current = text.text?.Trim() ?? "";
-                var renamed = current.ToUpperInvariant() switch
-                {
-                    "VIDEO" => "VR VIDEO",
-                    "CONTROLS" => "VR CONTROLS",
-                    "GAMEPLAY" => "VR SETTINGS",
-                    _ => null,
-                };
-                if (renamed is null)
-                    continue;
-                var localizer = tab.m_localizedText;
-                if (localizer is not null && localizer != null && localizer.enabled)
-                    localizer.enabled = false;
-                text.text = char.IsLower(current.LastOrDefault()) ? Title(renamed) : renamed;
-                if (Diag.Verbose)
-                    log.Msg($"settings: tab \"{current}\" renamed");
-            }
-
-            this.settings = settings;
-            ControlsPage();
-            SettingsPage();
-            VideoPage();
-            HideRow(SettingType.VSync);
-            HideRow(SettingType.SplitScreenStereo);
-            RelabelRow(SettingType.RenderScale, "Render Scale (Restart Required)");
-        }
-        catch (Exception exception)
-        {
-            if (relabelWarnings++ < 3)
-                log.Msg($"settings: relabel failed ({exception.GetType().Name}: {exception.Message})");
-        }
-    }
-
-    private int relabelWarnings;
-
-    // The mod's own rows: copies of the game's own toggle, dropdown and
-    // slider rows with the parts that bind them to a game setting taken out.
-    // Toggles are switched by the pointer (Click); dropdowns and sliders are
-    // the game's own controls, read back a few times a second (PollRows).
-    private enum RowKind { Toggle, Dropdown, Slider }
-
-    private sealed class ModRow
-    {
-        internal string Label = "";
-        internal RowKind Kind;
-        internal Func<Settings, bool>? On;
-        internal Action<Settings>? Flip;
-        internal string[] Options = Array.Empty<string>();
-        internal Func<Settings, int>? GetIndex;
-        internal Action<Settings, int>? SetIndex;
-        internal float Min, Max;
-        internal Func<Settings, float>? GetValue;
-        internal Action<Settings, float>? SetValue;
-        internal Func<float, string> Format = value => value.ToString("0");
-        internal GameObject? Row;
-        internal UnityEngine.UI.Toggle? Toggle;
-        internal Il2CppTMPro.TMP_Dropdown? Dropdown;
-        internal UnityEngine.UI.Slider? Slider;
-        internal TextMeshProUGUI? Text;
-        internal TMP_Text? ValueText;
-        internal int LastIndex = -1;
-        internal float LastValue = float.NaN;
-        internal bool Alive => Row is not null && Row != null;
-    }
-
-    private Settings? settings;
-    private static readonly float[] SnapAngles = { 15f, 22.5f, 30f, 45f, 60f, 90f };
-
-    private readonly ModRow[] controlRows =
-    {
-        new()
-        {
-            Label = "Left Handed", Kind = RowKind.Toggle, On = s => s.LeftHandedSetting,
-            Flip = s => s.SetLeftHanded(!s.LeftHandedSetting),
-        },
-        new()
-        {
-            Label = "Physical Washer", Kind = RowKind.Toggle, On = s => s.PhysicalWasher,
-            Flip = s => s.SetPhysicalWasher(!s.PhysicalWasher),
-        },
-        new()
-        {
-            Label = "Physical Attachments", Kind = RowKind.Toggle, On = s => s.PhysicalAttachments,
-            Flip = s => s.SetPhysicalAttachments(!s.PhysicalAttachments),
-        },
-        new()
-        {
-            Label = "Physical Belt", Kind = RowKind.Toggle, On = s => s.BeltStrap,
-            Flip = s => s.SetBeltStrap(!s.BeltStrap),
-        },
-        new()
-        {
-            Label = "Swap Hand Buttons", Kind = RowKind.Toggle, On = s => s.SwapHandButtons,
-            Flip = s => s.SetSwapHandButtons(!s.SwapHandButtons),
-        },
-        new()
-        {
-            Label = "Control Preset", Kind = RowKind.Dropdown, Options = new[] { "Default", "Less Buttons", "R Stick Scan" },
-            GetIndex = s => s.ControlPreset, SetIndex = (s, index) => s.SetControlPreset(index),
-        },
-        new()
-        {
-            Label = "Turn Mode", Kind = RowKind.Dropdown, Options = new[] { "Smooth", "Snap", "Off" },
-            GetIndex = s => s.TurnOff ? 2 : s.SnapTurn ? 1 : 0, SetIndex = (s, index) => s.SetTurnMode(index),
-        },
-        new()
-        {
-            Label = "Smooth Turn Sensitivity", Kind = RowKind.Slider, Min = 30f, Max = 360f,
-            GetValue = s => s.SmoothTurnSpeed, SetValue = (s, value) => s.SetSmoothTurnSpeed(value),
-            Format = value => $"{value:0}°/s",
-        },
-        new()
-        {
-            Label = "Snap Turn Sensitivity", Kind = RowKind.Dropdown, Options = SnapAngles.Select(angle => $"{angle:0.#}°").ToArray(),
-            GetIndex = s => Nearest(SnapAngles, s.SnapAngle), SetIndex = (s, index) => s.SetSnapAngle(SnapAngles[index]),
-        },
-    };
-
-    private readonly ModRow[] videoRows =
-    {
-        new()
-        {
-            Label = "FSR 1 (Restart Required)", Kind = RowKind.Dropdown,
-            Options = new[] { "Off", "Ultra Quality", "Quality", "Balanced", "Performance" },
-            GetIndex = s => s.Fsr, SetIndex = (s, index) => s.SetFsr(index),
-        },
-    };
-
-    private readonly ModRow[] settingRows =
-    {
-        new()
-        {
-            Label = "Nozzle Names", Kind = RowKind.Toggle, On = s => s.NozzleNames,
-            Flip = s => s.SetNozzleNames(!s.NozzleNames),
-        },
-        new()
-        {
-            Label = "Laser Smoothing", Kind = RowKind.Toggle, On = s => s.LaserSmoothing,
-            Flip = s => s.SetLaserSmoothing(!s.LaserSmoothing),
-        },
-        new()
-        {
-            Label = "Disable Tutorials", Kind = RowKind.Toggle, On = s => s.DisableTutorials,
-            Flip = s => s.SetDisableTutorials(!s.DisableTutorials),
-        },
-        new()
-        {
-            Label = "Hide Interaction Hints", Kind = RowKind.Toggle, On = s => s.HideInteractionHints,
-            Flip = s => s.SetHideInteractionHints(!s.HideInteractionHints),
-        },
-        new()
-        {
-            Label = "Belt Height", Kind = RowKind.Dropdown, Options = new[] { "Default", "High", "Higher" },
-            GetIndex = s => s.BeltHeight, SetIndex = (s, index) => s.SetBeltHeight(index),
-        },
-        new()
-        {
-            Label = "Rumble Fade Out", Kind = RowKind.Dropdown, Options = new[] { "2 Seconds", "5 Seconds", "1 Minute", "Off" },
-            GetIndex = s => s.RumbleFadeOut, SetIndex = (s, index) => s.SetRumbleFadeOut(index),
-        },
-        new()
-        {
-            Label = "Sprint to Stand", Kind = RowKind.Toggle, On = s => s.SprintToStand,
-            Flip = s => s.SetSprintToStand(!s.SprintToStand),
-        },
-        new()
-        {
-            Label = "Auto Detect SteamVR", Kind = RowKind.Toggle, On = s => s.AutoDetectSteamVR,
-            Flip = s => s.SetAutoDetectSteamVR(!s.AutoDetectSteamVR),
-        },
-        new()
-        {
-            Label = "Spectator Camera", Kind = RowKind.Toggle, On = s => s.SmoothCamera,
-            Flip = s => s.SetSmoothCamera(!s.SmoothCamera),
-        },
-        new()
-        {
-            Label = "Spectator Camera FOV", Kind = RowKind.Slider, Min = 50f, Max = 120f,
-            GetValue = s => s.SmoothCameraFov, SetValue = (s, value) => s.SetSmoothCameraFov(value),
-            Format = value => $"{value:0}°",
-        },
-    };
-
-    private static int Nearest(float[] values, float current)
-    {
-        var best = 0;
-        for (var index = 1; index < values.Length; index++)
-        {
-            if (Mathf.Abs(values[index] - current) < Mathf.Abs(values[best] - current))
-                best = index;
-        }
-
-        return best;
-    }
-
-    private readonly HashSet<string> templateMissingLogged = new();
-    private int pagesLogged;
-    private bool controlsContainerLogged;
-
-    // VR CONTROLS: the mod's rows only, in the page's main list.
-    private void ControlsPage()
-    {
-        var presets = Row(SettingType.ControlPresets);
-        if (presets is null || settings is null)
-            return;   // the controls page is not built yet
-
-        // The rows go into the presets list (the one the game itself shows
-        // settings rows in); everything else on the page (the key bindings
-        // area) is switched off, and that list is stretched to fill the page.
-        var container = presets.transform.parent;
-        if (container is null)
-            return;
-        BuildRows(controlRows, container, 0);
-        var kept = controlRows.Where(row => row.Alive).Select(row => row.Row!.transform).ToList();
-        var hidden = Isolate(kept);
-        if (kept.Count > 0)
-            Fill(kept[0]);
-        if (Diag.Verbose && hidden > 0 && pagesLogged++ < 10)
-            log.Msg($"settings: VR CONTROLS page: {hidden} other item(s) hidden");
-    }
-
-    // Every container between the row's list and its tab page fills its
-    // parent, so a list that was a small box at the top gets the whole page.
-    private void Fill(Transform row)
-    {
-        var pageType = Il2CppType.Of<TabPage>();
-        var scroll = (UnityEngine.UI.ScrollRect?)null;
-        for (var node = row.parent; node is not null && node != null; node = node.parent)
-        {
-            // The page's own frame keeps its margins (it leaves room for the
-            // tabs above): only what is inside it is stretched.
-            if (node.GetComponent(pageType) is { } found && found != null)
-                break;
-            if (node.parent is { } up && up != null && up.GetComponent(pageType) is { } pageAbove && pageAbove != null)
-                break;
-
-            scroll ??= node.GetComponent<UnityEngine.UI.ScrollRect>();
-            if (scroll is null)
-                continue;   // inside the list itself (content, viewport)
-
-            var rect = node.TryCast<RectTransform>();
-            if (rect is null)
-                continue;
-            if (rect.anchorMin != Vector2.zero || rect.anchorMax != Vector2.one || rect.offsetMin != Vector2.zero || rect.offsetMax != Vector2.zero)
-            {
-                rect.anchorMin = Vector2.zero;
-                rect.anchorMax = Vector2.one;
-                rect.offsetMin = Vector2.zero;
-                rect.offsetMax = Vector2.zero;
-            }
-
-            var layout = node.GetComponent<UnityEngine.UI.LayoutElement>() ?? node.gameObject.AddComponent<UnityEngine.UI.LayoutElement>();
-            if (layout.flexibleHeight < 1f)
-            {
-                layout.flexibleHeight = 1f;
-                layout.preferredHeight = -1f;
-                layout.minHeight = -1f;
-            }
-        }
-
-        if (!filledLogged && scroll is not null)
-        {
-            filledLogged = true;
-            log.Msg($"settings: VR CONTROLS list \"{scroll.name}\" stretched to the page");
-        }
-    }
-
-    private bool filledLogged;
-
-    // The tallest scroll list on the row's tab page (the key binding list on
-    // the controls page): the mod's rows go there rather than into the small
-    // presets box at the top.
-    private Transform? MainList(Transform row)
-    {
-        var pageType = Il2CppType.Of<TabPage>();
-        Transform? page = null;
-        for (var node = row; node is not null && node != null; node = node.parent)
-        {
-            if (node.GetComponent(pageType) is { } found && found != null)
-            {
-                page = node;
-                break;
-            }
-        }
-
-        if (page is null || !page.gameObject.activeInHierarchy)
-            return null;
-
-        UnityEngine.UI.ScrollRect? best = null;
-        var bestHeight = 0f;
-        // Only the lists that are on screen: the page keeps hidden ones (the
-        // other device's bindings) that the rows must not go into.
-        var lists = page.GetComponentsInChildren<UnityEngine.UI.ScrollRect>(false);
-        if (!controlsContainerLogged)
-        {
-            var chain = new List<string>();
-            for (var node = row; node is not null && node != null && node.Pointer != page.Pointer; node = node.parent)
-                chain.Add($"{node.name}{(node.gameObject.activeSelf ? "" : " (off)")}[{node.childCount}]");
-            log.Msg($"settings: controls page \"{page.name}\": presets row path {string.Join(" < ", chain)}");
-            for (var index = 0; lists is not null && index < lists.Length; index++)
-            {
-                var list = lists[index];
-                if (list is null || list == null)
-                    continue;
-                var view = list.viewport is not null && list.viewport != null ? list.viewport : list.transform.TryCast<RectTransform>();
-                log.Msg($"settings:   list \"{list.name}\" view {(view is null ? 0f : view.rect.height):0} tall, "
-                    + $"content \"{list.content?.name}\" with {list.content?.childCount ?? 0} item(s), active {list.isActiveAndEnabled}");
-            }
-        }
-        for (var index = 0; lists is not null && index < lists.Length; index++)
-        {
-            var list = lists[index];
-            if (list is null || list == null || list.content is null || list.content == null || !list.vertical
-                || !list.isActiveAndEnabled)
-                continue;
-            var view = list.viewport is not null && list.viewport != null ? list.viewport : list.transform.TryCast<RectTransform>();
-            var height = view is null ? 0f : view.rect.height;
-            if (height > bestHeight)
-            {
-                bestHeight = height;
-                best = list;
-            }
-        }
-
-        if (!controlsContainerLogged)
-        {
-            controlsContainerLogged = true;
-            log.Msg($"settings: VR CONTROLS rows go into \"{(best is null ? row.parent.name : best.content.name)}\" "
-                + $"({(best is null ? "the presets box" : $"scroll list {bestHeight:0} tall")})");
-        }
-
-        return best?.content;
-    }
-
-    // VR SETTINGS (the game's Gameplay tab): Vibration Intensity (the game's
-    // own gamepad vibration row, renamed) and the mod's rows under it.
-    private void SettingsPage()
-    {
-        var vibration = Row(SettingType.GamepadVibration);
-        if (vibration is null || settings is null)
-            return;
-
-        // Any gameplay row shows where the gameplay page is.
-        SettingUIElement? anchor = null;
-        var rows = UnityEngine.Object.FindObjectsOfType(Il2CppType.Of<SettingUIElement>());
-        for (var index = 0; rows is not null && index < rows.Length; index++)
-        {
-            var row = rows[index]?.TryCast<SettingUIElement>();
-            if (row is not null && row != null && row.m_type != SettingType.GamepadVibration && gameplayTypes.Contains(row.m_type))
-            {
-                anchor = row;
-                break;
-            }
-        }
-
-        var container = anchor?.transform.parent ?? vibration.transform.parent;
-        if (container is null)
-            return;
-        if (vibration.transform.parent.Pointer != container.Pointer)
-        {
-            vibration.transform.SetParent(container, false);
-            vibration.transform.SetAsFirstSibling();
-            log.Msg("settings: Vibration Intensity moved onto the VR SETTINGS page");
-        }
-
-        if (!vibration.gameObject.activeSelf)
-            vibration.gameObject.SetActive(true);
-
-        var option = vibration.m_option;
-        var label = option is null || option == null ? null : option.GetComponent<TextMeshProUGUI>();
-        if (label is not null && label != null && label.text != "Vibration Intensity")
-        {
-            option!.enabled = false;
-            label.text = "Vibration Intensity";
-        }
-
-        BuildRows(settingRows, container, vibration.transform.GetSiblingIndex() + 1);
-        var keep = settingRows.Where(row => row.Alive).Select(row => row.Row!.transform).Append(vibration.transform);
-        var hidden = Isolate(keep);
-        if (Diag.Verbose && hidden > 0 && pagesLogged++ < 10)
-            log.Msg($"settings: VR SETTINGS page: {hidden} other item(s) hidden");
-    }
-
-    // VR VIDEO: the mod's rows first, above the game's video rows.
-    private void VideoPage()
-    {
-        if (settings is null)
-            return;
-        SettingUIElement? anchor = null;
-        var rows = UnityEngine.Object.FindObjectsOfType(Il2CppType.Of<SettingUIElement>());
-        for (var index = 0; rows is not null && index < rows.Length; index++)
-        {
-            var row = rows[index]?.TryCast<SettingUIElement>();
-            // The page's main list: the parent holding the most rows.
-            if (row is not null && row != null && videoTypes.Contains(row.m_type) && !row.gameObject.name.StartsWith("PowerWashVR", StringComparison.Ordinal)
-                && row.transform.parent is { } parent && (anchor is null || parent.childCount > anchor.transform.parent.childCount))
-                anchor = row;
-        }
-
-        var container = anchor?.transform.parent;
-        if (container is null)
-            return;
-        BuildRows(videoRows, container, 0);
-    }
-
-    // The rows in order, from a sibling position in the container.
-    private void BuildRows(ModRow[] specs, Transform container, int start)
-    {
-        var wanted = start;
-        foreach (var spec in specs)
-        {
-            if (!spec.Alive)
-                Build(spec, container);
-            if (!spec.Alive)
-                continue;
-
-            var row = spec.Row!.transform;
-            if (row.parent.Pointer != container.Pointer)
-                row.SetParent(container, false);
-            if (row.GetSiblingIndex() != wanted)
-                row.SetSiblingIndex(wanted);
-            if (!spec.Row!.activeSelf)
-                spec.Row.SetActive(true);
-            Show(spec);
-            wanted++;
-        }
-    }
-
-    private SettingUIElement? Template(RowKind kind)
-    {
-        var type = kind switch
-        {
-            RowKind.Dropdown => Il2CppType.Of<SettingDropdown>(),
-            RowKind.Slider => Il2CppType.Of<SettingSlider>(),
-            _ => Il2CppType.Of<SettingToggle>(),
-        };
-
-        var all = Resources.FindObjectsOfTypeAll(type);
-        for (var index = 0; all is not null && index < all.Length; index++)
-        {
-            var candidate = all[index]?.TryCast<SettingUIElement>();
-            if (candidate is null || candidate == null || !candidate.gameObject.scene.IsValid()
-                || candidate.gameObject.name.StartsWith("PowerWashVR", StringComparison.Ordinal)
-                || candidate.TryCast<SettingLanguageDropdown>() is not null)
-                continue;
-            var ok = kind switch
-            {
-                RowKind.Dropdown => candidate.TryCast<SettingDropdown>()?.m_dropdown is { } dropdown && dropdown != null,
-                RowKind.Slider => candidate.TryCast<SettingSlider>()?.m_slider is { } slider && slider != null,
-                _ => candidate.TryCast<SettingToggle>()?.m_toggle is { } toggle && toggle != null,
-            };
-            if (ok)
-                return candidate;
-        }
-
-        return null;
-    }
-
-    private void Build(ModRow spec, Transform parent)
-    {
-        var template = Template(spec.Kind);
-        if (template is null)
-        {
-            if (templateMissingLogged.Add(spec.Kind.ToString()))
-                log.Msg($"settings: no {spec.Kind} row to copy for the mod's rows yet");
-            return;
-        }
-
-        // Built under an inactive holder so none of the copy's scripts wake up
-        // before the setting binding is removed.
-        var holder = new GameObject("PowerWashVR Holder");
-        holder.SetActive(false);
-        try
-        {
-            var copy = UnityEngine.Object.Instantiate(template.gameObject, holder.transform, false);
-            copy.name = $"PowerWashVR {spec.Label}";
-            var element = copy.GetComponent<SettingUIElement>();
-            var label = element?.m_option?.GetComponent<TextMeshProUGUI>();
-            var toggle = element?.TryCast<SettingToggle>()?.m_toggle;
-            var dropdown = element?.TryCast<SettingDropdown>()?.m_dropdown;
-            var slider = element?.TryCast<SettingSlider>()?.m_slider;
-
-            // A slider row's number: a text other than the label showing digits.
-            TMP_Text? valueText = null;
-            if (spec.Kind == RowKind.Slider)
-            {
-                var texts = copy.GetComponentsInChildren<TMP_Text>(true);
-                for (var index = 0; texts is not null && index < texts.Length; index++)
-                {
-                    var text = texts[index];
-                    if (text is null || text == null || (label is not null && text.Pointer == label.Pointer))
-                        continue;
-                    if ((text.text ?? "").Any(char.IsDigit))
-                    {
-                        valueText = text;
-                        break;
-                    }
-                }
-            }
-
-            var bound = copy.GetComponentsInChildren<SettingUIElement>(true);
-            for (var index = 0; bound is not null && index < bound.Length; index++)
-                UnityEngine.Object.DestroyImmediate(bound[index]);
-            var localizers = copy.GetComponentsInChildren<UnityEngine.Localization.Components.LocalizeStringEvent>(true);
-            for (var index = 0; localizers is not null && index < localizers.Length; index++)
-                UnityEngine.Object.DestroyImmediate(localizers[index]);
-
-            copy.transform.SetParent(parent, false);
-            copy.SetActive(true);
-
-            if (label is not null && label != null)
-                label.text = spec.Label;
-
-            if (toggle is not null && toggle != null)
-                toggle.interactable = true;
-
-            if (dropdown is not null && dropdown != null)
-            {
-                dropdown.ClearOptions();
-                var options = new Il2CppSystem.Collections.Generic.List<string>();
-                foreach (var option in spec.Options)
-                    options.Add(option);
-                dropdown.AddOptions(options);
-                dropdown.interactable = true;
-            }
-
-            if (slider is not null && slider != null)
-            {
-                slider.minValue = spec.Min;
-                slider.maxValue = spec.Max;
-                slider.wholeNumbers = true;
-                slider.interactable = true;
-            }
-
-            spec.Row = copy;
-            spec.Toggle = toggle;
-            spec.Dropdown = dropdown;
-            spec.Slider = slider;
-            spec.Text = label;
-            spec.ValueText = valueText;
-            spec.LastIndex = -1;
-            spec.LastValue = float.NaN;
-            Show(spec);
-            if (Diag.Verbose)
-                log.Msg($"settings: \"{spec.Label}\" {spec.Kind.ToString().ToLowerInvariant()} row added (copied from \"{template.name}\", "
-                + $"label {(label is null ? "missing" : "found")}"
-                + (spec.Kind == RowKind.Slider ? $", value text {(valueText is null ? "missing" : "found")}" : "") + ")");
-        }
-        catch (Exception exception)
-        {
-            log.Msg($"settings: \"{spec.Label}\" row not added ({exception.GetType().Name}: {exception.Message})");
-        }
-        finally
-        {
-            UnityEngine.Object.Destroy(holder);
-        }
-    }
-
-    // The control shows the setting's current value.
-    private void Show(ModRow spec)
-    {
-        if (settings is null)
-            return;
-
-        if (spec.Text is not null && spec.Text != null && spec.Text.text != spec.Label)
-            spec.Text.text = spec.Label;
-
-        switch (spec.Kind)
-        {
-            case RowKind.Toggle when spec.Toggle is not null && spec.Toggle != null:
-                var on = spec.On!(settings);
-                if (spec.Toggle.isOn != on)
-                    spec.Toggle.SetIsOnWithoutNotify(on);
-                break;
-            case RowKind.Dropdown when spec.Dropdown is not null && spec.Dropdown != null:
-                var index = spec.GetIndex!(settings);
-                if (spec.Dropdown.value != index)
-                    spec.Dropdown.SetValueWithoutNotify(index);
-                spec.LastIndex = index;
-                break;
-            case RowKind.Slider when spec.Slider is not null && spec.Slider != null:
-                var value = Mathf.Clamp(spec.GetValue!(settings), spec.Min, spec.Max);
-                if (Mathf.Abs(spec.Slider.value - value) > 0.01f)
-                    spec.Slider.SetValueWithoutNotify(value);
-                spec.LastValue = value;
-                if (spec.ValueText is not null && spec.ValueText != null)
-                    spec.ValueText.text = spec.Format(value);
-                break;
-        }
-    }
-
-    // Dropdowns and sliders changed by the pointer are read back here.
-    private void PollRows()
-    {
-        if (settings is null)
-            return;
-
-        foreach (var spec in controlRows.Concat(settingRows).Concat(videoRows))
-        {
-            if (!spec.Alive)
-                continue;
-            try
-            {
-                if (spec.Kind == RowKind.Dropdown && spec.Dropdown is { } dropdown && dropdown != null)
-                {
-                    var index = dropdown.value;
-                    if (index != spec.LastIndex && index >= 0 && index < spec.Options.Length)
-                    {
-                        spec.SetIndex!(settings, index);
-                        spec.LastIndex = index;
-                        log.Msg($"settings: {spec.Label} -> {spec.Options[index]}");
-                    }
-                }
-                else if (spec.Kind == RowKind.Slider && spec.Slider is { } slider && slider != null)
-                {
-                    var value = Mathf.Round(slider.value);
-                    if (float.IsNaN(spec.LastValue) || Mathf.Abs(value - spec.LastValue) > 0.5f)
-                    {
-                        spec.SetValue!(settings, value);
-                        spec.LastValue = value;
-                        if (spec.ValueText is not null && spec.ValueText != null)
-                            spec.ValueText.text = spec.Format(value);
-                        if (sliderLogs++ < 40)
-                            log.Msg($"settings: {spec.Label} -> {spec.Format(value)}");
-                    }
-                }
-            }
-            catch
-            {
-                // Read again next time.
-            }
-        }
-    }
-
-    private int sliderLogs;
-
-    // A row of the settings screen by its setting.
-    private static SettingUIElement? Row(SettingType type)
-    {
-        var rows = UnityEngine.Object.FindObjectsOfType(Il2CppType.Of<SettingUIElement>());
-        for (var index = 0; rows is not null && index < rows.Length; index++)
-        {
-            var row = rows[index]?.TryCast<SettingUIElement>();
-            if (row is not null && row != null && row.m_type == type)
-                return row;
-        }
-
-        return null;
-    }
-
-    // A game row's label, replaced (its localizer off so it stays).
-    private void RelabelRow(SettingType type, string label)
-    {
-        var row = Row(type);
-        if (row is null)
-            return;
-        var text = row.m_option is { } option && option != null ? option.GetComponent<Il2CppTMPro.TextMeshProUGUI>() : null;
-        if (text is null || text == null)
-        {
-            var texts = row.GetComponentsInChildren<Il2CppTMPro.TextMeshProUGUI>(true);
-            text = texts is not null && texts.Length > 0 ? texts[0] : null;
-        }
-
-        if (text is null || text == null || text.text == label)
-            return;
-        var localizer = text.GetComponent<UnityEngine.Localization.Components.LocalizeStringEvent>();
-        if (localizer is not null && localizer != null && localizer.enabled)
-            localizer.enabled = false;
-        var was = text.text;
-        text.text = label;
-        if (relabelLogs++ < 3)
-            log.Msg($"settings: \"{was}\" row renamed \"{label}\"");
-    }
-
-    private int relabelLogs;
-
-    private static void HideRow(SettingType type)
-    {
-        var row = Row(type);
-        if (row is not null && row.gameObject.activeSelf)
-            row.gameObject.SetActive(false);
-    }
-
-    // Everything between the kept rows and their tab page that is not on the
-    // way to one of them is switched off. Returns how many items it switched off.
-    private static int Isolate(IEnumerable<Transform> keepRows)
-    {
-        var pageType = Il2CppType.Of<TabPage>();
-        var keep = new HashSet<IntPtr>();
-        var parents = new List<Transform>();
-        Transform? page = null;
-        foreach (var row in keepRows)
-        {
-            for (var node = row; node is not null && node != null; node = node.parent)
-            {
-                keep.Add(node.Pointer);
-                if (node.GetComponent(pageType) is { } found && found != null)
-                {
-                    page = node;
-                    break;
-                }
-
-                if (node.parent is { } parent && parent != null && !parents.Any(known => known.Pointer == parent.Pointer))
-                    parents.Add(parent);
-            }
-        }
-
-        if (page is null)
-            return 0;
-
-        var hidden = 0;
-        foreach (var parent in parents)
-        {
-            for (var index = 0; index < parent.childCount; index++)
-            {
-                var child = parent.GetChild(index);
-                if (child is null || child == null || keep.Contains(child.Pointer) || !child.gameObject.activeSelf)
-                    continue;
-                child.gameObject.SetActive(false);
-                hidden++;
-            }
-        }
-
-        return hidden;
-    }
-
-    // A click on one of the mod's own rows (MenuPointer asks first).
-    internal bool Click(GameObject target)
-    {
-        if (settings is null)
-            return false;
-
-        foreach (var spec in controlRows.Concat(settingRows).Concat(videoRows))
-        {
-            if (!spec.Alive || spec.Kind != RowKind.Toggle)
-                continue;
-            for (var node = target.transform; node is not null && node != null; node = node.parent)
-            {
-                if (node.Pointer != spec.Row!.transform.Pointer)
-                    continue;
-                spec.Flip!(settings);
-                Show(spec);
-                log.Msg($"settings: {spec.Label} -> {(spec.On!(settings) ? "On" : "Off")}");
-                return true;
-            }
-        }
-
-        return false;
-    }
-
-    private static string Title(string text) =>
-        string.Join(" ", text.Split(' ').Select(word => word == "VR" ? word : word[0] + word[1..].ToLowerInvariant()));
+	private enum RowKind
+	{
+		Toggle,
+		Dropdown,
+		Slider
+	}
+
+	private sealed class ModRow
+	{
+		internal string Label = "";
+
+		internal RowKind Kind;
+
+		internal System.Func<Settings, bool>? On;
+
+		internal System.Action<Settings>? Flip;
+
+		internal string[] Options = System.Array.Empty<string>();
+
+		internal System.Func<Settings, int>? GetIndex;
+
+		internal System.Action<Settings, int>? SetIndex;
+
+		internal float Min;
+
+		internal float Max;
+
+		internal System.Func<Settings, float>? GetValue;
+
+		internal System.Action<Settings, float>? SetValue;
+
+		internal System.Func<float, string> Format = (float value) => value.ToString("0");
+
+		internal GameObject? Row;
+
+		internal Toggle? Toggle;
+
+		internal TMP_Dropdown? Dropdown;
+
+		internal Slider? Slider;
+
+		internal TextMeshProUGUI? Text;
+
+		internal TMP_Text? ValueText;
+
+		internal int LastIndex = -1;
+
+		internal float LastValue = float.NaN;
+
+		internal bool Alive
+		{
+			get
+			{
+				if ((object)Row != null)
+				{
+					return Row != null;
+				}
+				return false;
+			}
+		}
+	}
+
+	private readonly MelonLogger.Instance log;
+
+	private static readonly string Folder = Path.Combine(MelonEnvironment.UserDataDirectory, "PowerWashVR");
+
+	private readonly string path = Path.Combine(Folder, "VrVideoSettings.txt");
+
+	private readonly string gameplayPath = Path.Combine(Folder, "VrGameplaySettings.txt");
+
+	private readonly string flatPath = Path.Combine(Folder, "FlatSettings.txt");
+
+	private readonly string markerPath = Path.Combine(Folder, "vr-settings-in-use.marker");
+
+	private readonly HashSet<SettingType> videoTypes = new HashSet<SettingType>();
+
+	private readonly HashSet<SettingType> gameplayTypes = new HashSet<SettingType>();
+
+	private SettingsManager? manager;
+
+	private SettingsSaveManager? saver;
+
+	private readonly HashSet<SettingType> owned = new HashSet<SettingType>();
+
+	private readonly System.Collections.Generic.Dictionary<SettingType, Il2CppSystem.Object?> flat = new System.Collections.Generic.Dictionary<SettingType, Il2CppSystem.Object>();
+
+	private bool active;
+
+	private float nextTry;
+
+	private float nextPoll;
+
+	private float nextLabels;
+
+	private float valuesLogAt = -1f;
+
+	private int failures;
+
+	private int vsyncChecks;
+
+	private string lastPipeline = "";
+
+	internal static bool Applying;
+
+	private float loggedRenderScale = -1f;
+
+	private int loggedResolutionSkips;
+
+	private static float endedAt = -100f;
+
+	private const string FileHeader = "# PowerWash VR video settings v2";
+
+	internal static bool UnfilteredOptions;
+
+	private string lastVibration = "";
+
+	private int fullscreenLogged;
+
+	private int itemListsLogged;
+
+	private string lastItems = "";
+
+	private static readonly System.Collections.Generic.List<Il2CppSystem.Object> KeepAlive = new System.Collections.Generic.List<Il2CppSystem.Object>();
+
+	private static readonly System.Collections.Generic.Dictionary<SettingType, Il2CppSystem.Object> keys = new System.Collections.Generic.Dictionary<SettingType, Il2CppSystem.Object>();
+
+	private static readonly HashSet<System.IntPtr> goodClasses = new HashSet<System.IntPtr>();
+
+	private int repairs;
+
+	private readonly System.Collections.Generic.List<(SettingType Type, Il2CppSystem.Object Value)> swapped = new System.Collections.Generic.List<(SettingType, Il2CppSystem.Object)>();
+
+	private int savesLogged;
+
+	private string lastWritten = "";
+
+	private readonly System.Collections.Generic.Dictionary<SettingType, string> lastValues = new System.Collections.Generic.Dictionary<SettingType, string>();
+
+	private int changeLogs;
+
+	private bool flatRecovered;
+
+	private int relabelWarnings;
+
+	private Settings? settings;
+
+	private static readonly float[] SnapAngles = new float[6] { 15f, 22.5f, 30f, 45f, 60f, 90f };
+
+	private readonly ModRow[] controlRows = new ModRow[9]
+	{
+		new ModRow
+		{
+			Label = "Left Handed",
+			Kind = RowKind.Toggle,
+			On = (Settings s) => s.LeftHandedSetting,
+			Flip = (Settings s) =>
+			{
+				s.SetLeftHanded(!s.LeftHandedSetting);
+			}
+		},
+		new ModRow
+		{
+			Label = "Physical Washer",
+			Kind = RowKind.Toggle,
+			On = (Settings s) => s.PhysicalWasherSetting,
+			Flip = (Settings s) =>
+			{
+				s.SetPhysicalWasher(!s.PhysicalWasherSetting);
+			}
+		},
+		new ModRow
+		{
+			Label = "Physical Attachments",
+			Kind = RowKind.Toggle,
+			On = (Settings s) => s.PhysicalAttachments,
+			Flip = (Settings s) =>
+			{
+				s.SetPhysicalAttachments(!s.PhysicalAttachments);
+			}
+		},
+		new ModRow
+		{
+			Label = "Physical Belt",
+			Kind = RowKind.Toggle,
+			On = (Settings s) => s.BeltStrap,
+			Flip = (Settings s) =>
+			{
+				s.SetBeltStrap(!s.BeltStrap);
+			}
+		},
+		new ModRow
+		{
+			Label = "Swap Hand Buttons",
+			Kind = RowKind.Toggle,
+			On = (Settings s) => s.SwapHandButtons,
+			Flip = (Settings s) =>
+			{
+				s.SetSwapHandButtons(!s.SwapHandButtons);
+			}
+		},
+		new ModRow
+		{
+			Label = "Control Preset",
+			Kind = RowKind.Dropdown,
+			Options = new string[3] { "Default", "Less Buttons", "R Stick Scan" },
+			GetIndex = (Settings s) => s.ControlPreset,
+			SetIndex = (Settings s, int index) =>
+			{
+				s.SetControlPreset(index);
+			}
+		},
+		new ModRow
+		{
+			Label = "Turn Mode",
+			Kind = RowKind.Dropdown,
+			Options = new string[3] { "Smooth", "Snap", "Off" },
+			GetIndex = (Settings s) => (!s.TurnOff) ? (s.SnapTurn ? 1 : 0) : 2,
+			SetIndex = (Settings s, int index) =>
+			{
+				s.SetTurnMode(index);
+			}
+		},
+		new ModRow
+		{
+			Label = "Smooth Turn Sensitivity",
+			Kind = RowKind.Slider,
+			Min = 30f,
+			Max = 360f,
+			GetValue = (Settings s) => s.SmoothTurnSpeed,
+			SetValue = (Settings s, float value) =>
+			{
+				s.SetSmoothTurnSpeed(value);
+			},
+			Format = (float value) => $"{value:0}°/s"
+		},
+		new ModRow
+		{
+			Label = "Snap Turn Sensitivity",
+			Kind = RowKind.Dropdown,
+			Options = SnapAngles.Select((float angle) => $"{angle:0.#}°").ToArray(),
+			GetIndex = (Settings s) => Nearest(SnapAngles, s.SnapAngle),
+			SetIndex = (Settings s, int index) =>
+			{
+				s.SetSnapAngle(SnapAngles[index]);
+			}
+		}
+	};
+
+	private readonly ModRow[] generalRows = new ModRow[1]
+	{
+		new ModRow
+		{
+			Label = "VR Mod Auto-Updates",
+			Kind = RowKind.Toggle,
+			On = (Settings s) => s.AutoUpdate,
+			Flip = (Settings s) =>
+			{
+				s.SetAutoUpdate(!s.AutoUpdate);
+			}
+		}
+	};
+
+	private static readonly SettingType[] GeneralTypes = new SettingType[6]
+	{
+		SettingType.Language,
+		SettingType.HudPrompts,
+		SettingType.ReticleVisibility,
+		SettingType.TaskMarkers,
+		SettingType.AutoSave,
+		SettingType.Crossplay
+	};
+
+	private readonly ModRow[] videoRows = new ModRow[1]
+	{
+		new ModRow
+		{
+			Label = "FSR 1 (Restart Required)",
+			Kind = RowKind.Dropdown,
+			Options = new string[5] { "Off", "Ultra Quality", "Quality", "Balanced", "Performance" },
+			GetIndex = (Settings s) => s.Fsr,
+			SetIndex = (Settings s, int index) =>
+			{
+				s.SetFsr(index);
+			}
+		}
+	};
+
+	private readonly ModRow[] settingRows = new ModRow[9]
+	{
+		new ModRow
+		{
+			Label = "Nozzle Names",
+			Kind = RowKind.Toggle,
+			On = (Settings s) => s.NozzleNames,
+			Flip = (Settings s) =>
+			{
+				s.SetNozzleNames(!s.NozzleNames);
+			}
+		},
+		new ModRow
+		{
+			Label = "Disable Tutorials",
+			Kind = RowKind.Toggle,
+			On = (Settings s) => s.DisableTutorials,
+			Flip = (Settings s) =>
+			{
+				s.SetDisableTutorials(!s.DisableTutorials);
+			}
+		},
+		new ModRow
+		{
+			Label = "Hide Interaction Hints",
+			Kind = RowKind.Toggle,
+			On = (Settings s) => s.HideInteractionHints,
+			Flip = (Settings s) =>
+			{
+				s.SetHideInteractionHints(!s.HideInteractionHints);
+			}
+		},
+		new ModRow
+		{
+			Label = "Belt Height",
+			Kind = RowKind.Dropdown,
+			Options = new string[3] { "Default", "High", "Higher" },
+			GetIndex = (Settings s) => s.BeltHeight,
+			SetIndex = (Settings s, int index) =>
+			{
+				s.SetBeltHeight(index);
+			}
+		},
+		new ModRow
+		{
+			Label = "Rumble Fade Out",
+			Kind = RowKind.Dropdown,
+			Options = new string[4] { "2 Seconds", "5 Seconds", "1 Minute", "Off" },
+			GetIndex = (Settings s) => s.RumbleFadeOut,
+			SetIndex = (Settings s, int index) =>
+			{
+				s.SetRumbleFadeOut(index);
+			}
+		},
+		new ModRow
+		{
+			Label = "Sprint to Stand",
+			Kind = RowKind.Toggle,
+			On = (Settings s) => s.SprintToStand,
+			Flip = (Settings s) =>
+			{
+				s.SetSprintToStand(!s.SprintToStand);
+			}
+		},
+		new ModRow
+		{
+			Label = "Auto Detect SteamVR",
+			Kind = RowKind.Toggle,
+			On = (Settings s) => s.AutoDetectSteamVR,
+			Flip = (Settings s) =>
+			{
+				s.SetAutoDetectSteamVR(!s.AutoDetectSteamVR);
+			}
+		},
+		new ModRow
+		{
+			Label = "Spectator Camera",
+			Kind = RowKind.Toggle,
+			On = (Settings s) => s.SmoothCamera,
+			Flip = (Settings s) =>
+			{
+				s.SetSmoothCamera(!s.SmoothCamera);
+			}
+		},
+		new ModRow
+		{
+			Label = "Spectator Camera FOV",
+			Kind = RowKind.Slider,
+			Min = 50f,
+			Max = 120f,
+			GetValue = (Settings s) => s.SmoothCameraFov,
+			SetValue = (Settings s, float value) =>
+			{
+				s.SetSmoothCameraFov(value);
+			},
+			Format = (float value) => $"{value:0}°"
+		}
+	};
+
+	private readonly HashSet<string> templateMissingLogged = new HashSet<string>();
+
+	private int pagesLogged;
+
+	private bool controlsContainerLogged;
+
+	private bool filledLogged;
+
+	private int sliderLogs;
+
+	private int relabelLogs;
+
+	internal static VrSettings? Current { get; private set; }
+
+	internal bool Active => active;
+
+	internal static bool Quitting { get; private set; }
+
+	internal static VrSettings? Last { get; private set; }
+
+	internal static bool KeepsGameFileClosed
+	{
+		get
+		{
+			if (!Patches.VrActive && !Applying && (Current == null || !Current.active) && (!Quitting || Last == null))
+			{
+				return Time.unscaledTime - endedAt < 5f;
+			}
+			return true;
+		}
+	}
+
+	internal VrSettings(MelonLogger.Instance log)
+	{
+		this.log = log;
+		try
+		{
+			string done202 = Path.Combine(Folder, "flat-repair-2.0.2.done");
+			if (!File.Exists(done202))
+			{
+				Directory.CreateDirectory(Folder);
+				if (File.Exists(flatPath))
+				{
+					File.WriteAllText(markerPath, "2.0.2 repair");
+					log.Msg("settings: your own (non-VR) settings will be put back once from FlatSettings.txt");
+				}
+				File.WriteAllText(done202, System.DateTime.Now.ToString("s"));
+			}
+			string done203 = Path.Combine(Folder, "flat-repair-1.0.17.done");
+			if (!File.Exists(done203))
+			{
+				Directory.CreateDirectory(Folder);
+				if (File.Exists(flatPath))
+				{
+					File.WriteAllText(markerPath, "1.0.17 repair");
+					log.Msg("settings: your own (non-VR) settings will be put back once from FlatSettings.txt");
+				}
+				File.WriteAllText(done203, System.DateTime.Now.ToString("s"));
+			}
+		}
+		catch
+		{
+		}
+	}
+
+	internal void Update(GameState state, Settings settings, bool vr)
+	{
+		if (!vr)
+		{
+			if (active)
+			{
+				End();
+			}
+			return;
+		}
+		float now = Time.unscaledTime;
+		if (!active)
+		{
+			if (now >= nextTry && failures < 30)
+			{
+				nextTry = now + 1f;
+				Begin(state, settings);
+			}
+			return;
+		}
+		if (valuesLogAt > 0f && now >= valuesLogAt)
+		{
+			valuesLogAt = -1f;
+			LogValues("VR values in effect");
+		}
+		if (now >= nextPoll)
+		{
+			nextPoll = now + 0.25f;
+			this.settings = settings;
+			PollRows();
+			GuardWindowMode();
+			ReadVibration();
+			if (Patches.DataLogKinds.Length > 0)
+			{
+				log.Msg("settings: the game saved its settings in VR (its settings log line skipped); value classes: " + Patches.DataLogKinds);
+				Patches.DataLogKinds = "";
+			}
+			if (Patches.ResolutionSkips != loggedResolutionSkips)
+			{
+				loggedResolutionSkips = Patches.ResolutionSkips;
+				if (loggedResolutionSkips <= 10)
+				{
+					log.Msg($"settings: the game set the window resolution; left alone in VR ({loggedResolutionSkips} so far)");
+				}
+			}
+			if (Patches.DeferredRenderScale >= 0f && Patches.DeferredRenderScale != loggedRenderScale)
+			{
+				loggedRenderScale = Patches.DeferredRenderScale;
+				log.Msg($"settings: render scale {loggedRenderScale:0.##} kept for the next start (changing it in VR crashes the game)");
+			}
+			if (Patches.PipelineApplied != lastPipeline)
+			{
+				lastPipeline = Patches.PipelineApplied;
+				log.Msg("settings: graphics applied in place (no pipeline swap in VR): " + lastPipeline);
+			}
+			if (++vsyncChecks % 8 == 0)
+			{
+				VSyncOff();
+			}
+			if (vsyncChecks % 8 == 4 && state.InSettings && manager != null)
+			{
+				WriteVr(manager.m_settingData);
+			}
+			if (state.InSettings)
+			{
+				HideFullscreenItem();
+			}
+		}
+		if (state.InSettings && now >= nextLabels)
+		{
+			nextLabels = now + 0.5f;
+			Relabel(settings);
+		}
+	}
+
+	internal void SaveVr()
+	{
+		if (active && manager != null)
+		{
+			WriteVr(manager.m_settingData);
+		}
+	}
+
+	private void Begin(GameState state, Settings settings)
+	{
+		if (Quitting)
+		{
+			return;
+		}
+		SettingType key;
+		Il2CppSystem.Object value3;
+		try
+		{
+			string name = state.StateName;
+			if (name.Length == 0 || name.Contains("Splash", System.StringComparison.Ordinal) || name.Contains("Loading", System.StringComparison.Ordinal))
+			{
+				return;
+			}
+			SettingsManager found = (state.Viewport?.CurrentState)?.SettingsManager;
+			if (found == null || !found.Initialized)
+			{
+				return;
+			}
+			manager = found;
+			saver = found.m_settingsSaveManager?.TryCast<SettingsSaveManager>();
+			if (saver == null)
+			{
+				failures++;
+				log.Warning("settings: the game's settings saver was not found; VR video settings are not separated");
+				return;
+			}
+			owned.Clear();
+			flat.Clear();
+			videoTypes.Clear();
+			gameplayTypes.Clear();
+			SettingsManifest manifest = found.Manifest;
+			if (manifest.TryGetSettingsCollectionForScreenType(SettingsCollectionType.Video, out var video) && (object)video != null)
+			{
+				foreach (Setting setting in video.Settings)
+				{
+					if ((object)setting != null && setting != null)
+					{
+						videoTypes.Add(setting.Type);
+					}
+				}
+			}
+			if (manifest.TryGetSettingsCollectionForScreenType(SettingsCollectionType.Gameplay, out var gameplay) && (object)gameplay != null)
+			{
+				System.Collections.Generic.List<string> names = new System.Collections.Generic.List<string>();
+				foreach (Setting setting2 in gameplay.Settings)
+				{
+					if ((object)setting2 != null && !(setting2 == null))
+					{
+						gameplayTypes.Add(setting2.Type);
+						key = setting2.Type;
+						names.Add(key.ToString());
+					}
+				}
+				log.Msg("settings: gameplay tab has " + string.Join(", ", names));
+			}
+			gameplayTypes.Add(SettingType.GamepadVibration);
+			owned.UnionWith(videoTypes);
+			owned.UnionWith(gameplayTypes);
+			if (manifest.TryGetSettingsCollectionForScreenType(SettingsCollectionType.Controls, out var controls) && (object)controls != null)
+			{
+				System.Collections.Generic.List<string> names2 = new System.Collections.Generic.List<string>();
+				foreach (Setting setting3 in controls.Settings)
+				{
+					if ((object)setting3 != null && setting3 != null)
+					{
+						names2.Add($"{setting3.Type}{(setting3.Exposed ? "" : " (hidden)")}");
+					}
+				}
+				log.Msg("settings: controls tab has " + string.Join(", ", names2));
+			}
+			Il2CppSystem.Collections.Generic.Dictionary<SettingType, Il2CppSystem.Object> data = found.m_settingData;
+			LearnClasses(data);
+			foreach (SettingType type in owned)
+			{
+				flat[type] = (data.TryGetValue(type, out var value) ? value : null);
+			}
+			if (File.Exists(markerPath) && File.Exists(flatPath))
+			{
+				int recovered = 0;
+				foreach (var (type2, text) in ReadLines(flatPath))
+				{
+					if (owned.Contains(type2))
+					{
+						Il2CppSystem.Object value2 = Parse(type2, text);
+						if (value2 != null)
+						{
+							flat[type2] = value2;
+							recovered++;
+						}
+					}
+				}
+				log.Msg($"settings: the last VR session did not finish; {recovered} flat value(s) taken from {Path.GetFileName(flatPath)}");
+				try
+				{
+					foreach (System.Collections.Generic.KeyValuePair<SettingType, Il2CppSystem.Object> item in flat)
+					{
+						item.Deconstruct(out key, out value3);
+						SettingType type3 = key;
+						Il2CppSystem.Object value4 = value3;
+						if (value4 != null)
+						{
+							Set(type3, value4);
+						}
+					}
+					if (Patches.SaveToGameFile(saver, data))
+					{
+						File.Delete(markerPath);
+						log.Msg("settings: your own settings written back to the game's settings file");
+					}
+				}
+				catch (System.Exception ex)
+				{
+					log.Warning("settings: your own settings not written back (" + ex.GetType().Name + "); a flat start will try again");
+				}
+			}
+			else
+			{
+				Directory.CreateDirectory(Folder);
+				File.WriteAllLines(flatPath, Lines(from entry in flat
+					where entry.Value != null
+					select (Key: entry.Key, entry.Value), null));
+			}
+			LogValues("flat values kept for playing without VR");
+			int loaded = 0;
+			Applying = true;
+			if (File.Exists(path) && File.ReadLines(path).FirstOrDefault() == "# PowerWash VR video settings v2")
+			{
+				foreach (var (type4, text2) in ReadLines(path))
+				{
+					if (videoTypes.Contains(type4) && SetText(type4, text2))
+					{
+						loaded++;
+					}
+				}
+				log.Msg($"settings: {loaded} VR setting(s) loaded from {Path.GetFileName(path)}");
+			}
+			else
+			{
+				Defaults();
+			}
+			if (File.Exists(gameplayPath))
+			{
+				int gameplayLoaded = 0;
+				foreach (var (type5, text3) in ReadLines(gameplayPath))
+				{
+					if (gameplayTypes.Contains(type5) && SetText(type5, text3))
+					{
+						gameplayLoaded++;
+					}
+				}
+				log.Msg($"settings: {gameplayLoaded} VR gameplay setting(s) loaded from {Path.GetFileName(gameplayPath)}");
+			}
+			FixWindowMode();
+			GrassOff();
+			VSyncOff();
+			ReadVibration();
+			active = true;
+			Current = this;
+			Last = this;
+			valuesLogAt = Time.unscaledTime + 3f;
+			WriteVr(found.m_settingData);
+			Applying = false;
+			log.Msg($"settings: VR settings active ({owned.Count} setting(s) kept apart from the game's own)");
+		}
+		catch (System.Exception ex2)
+		{
+			failures++;
+			log.Warning($"settings: VR settings not set up ({ex2.GetType().Name}: {ex2.Message})");
+			try
+			{
+				foreach (System.Collections.Generic.KeyValuePair<SettingType, Il2CppSystem.Object> item2 in flat)
+				{
+					item2.Deconstruct(out key, out value3);
+					SettingType type6 = key;
+					Il2CppSystem.Object value5 = value3;
+					if (value5 != null)
+					{
+						Set(type6, value5);
+					}
+				}
+			}
+			catch
+			{
+			}
+			Applying = false;
+		}
+	}
+
+	private void Defaults()
+	{
+		System.Collections.Generic.List<string> applied = new System.Collections.Generic.List<string>();
+		foreach (SettingType type in owned)
+		{
+			if ((type != SettingType.Grass && type != SettingType.VideoQualityPreset && type != SettingType.WindowMode) || 1 == 0)
+			{
+				string[] options = Options(type);
+				string medium = options.FirstOrDefault((string value) => value.Equals("Medium", System.StringComparison.OrdinalIgnoreCase)) ?? options.FirstOrDefault((string value) => value.Contains("Medium", System.StringComparison.OrdinalIgnoreCase));
+				if (medium != null && SetNamed(type, medium))
+				{
+					applied.Add($"{type}={medium}");
+				}
+			}
+		}
+		(SettingType, string)[] array = new (SettingType, string)[2]
+		{
+			(SettingType.MSAA, "2x"),
+			(SettingType.AntiAliasing, "2x")
+		};
+		for (int num = 0; num < array.Length; num++)
+		{
+			(SettingType, string) tuple = array[num];
+			SettingType type2 = tuple.Item1;
+			string wanted = tuple.Item2;
+			string match = Options(type2).FirstOrDefault((string value) => value.Contains(wanted, System.StringComparison.OrdinalIgnoreCase)) ?? wanted;
+			if (SetNamed(type2, match))
+			{
+				applied.Add($"{type2}={match}");
+			}
+		}
+		try
+		{
+			manager.m_settingData.TryGetValue(SettingType.VideoQualityPreset, out var preset);
+			log.Msg($"settings: first VR run, Medium defaults: {string.Join(", ", applied)} (quality preset holds a {preset?.GetIl2CppType().FullName ?? "nothing"}, options [{string.Join(", ", Options(SettingType.VideoQualityPreset))}])");
+		}
+		catch
+		{
+			log.Msg("settings: first VR run, Medium defaults: " + string.Join(", ", applied));
+		}
+		string presetMedium = Options(SettingType.VideoQualityPreset).FirstOrDefault((string value) => value.Contains("Medium", System.StringComparison.OrdinalIgnoreCase));
+		if (presetMedium != null)
+		{
+			SetNamed(SettingType.VideoQualityPreset, presetMedium);
+		}
+	}
+
+	private void FixWindowMode()
+	{
+		try
+		{
+			if (!manager.m_settingData.TryGetValue(SettingType.WindowMode, out var value) || value == null)
+			{
+				return;
+			}
+			string text = value.ToString();
+			string[] options = Options(SettingType.WindowMode, unfiltered: true);
+			log.Msg($"settings: window mode \"{text}\", modes [{string.Join(", ", options)}]");
+			if (text.Contains("Exclusive", System.StringComparison.OrdinalIgnoreCase))
+			{
+				string borderless = options.FirstOrDefault((string option) => option.Contains("Borderless", System.StringComparison.OrdinalIgnoreCase) || option.Contains("FullScreenWindow", System.StringComparison.OrdinalIgnoreCase)) ?? options.FirstOrDefault((string option) => !option.Contains("Exclusive", System.StringComparison.OrdinalIgnoreCase));
+				if (borderless != null && SetNamed(SettingType.WindowMode, borderless))
+				{
+					log.Msg("settings: window mode changed to \"" + borderless + "\"");
+				}
+			}
+		}
+		catch (System.Exception ex)
+		{
+			log.Msg("settings: window mode not checked (" + ex.GetType().Name + ")");
+		}
+	}
+
+	private void GrassOff()
+	{
+		string[] options = Options(SettingType.Grass);
+		string off = options.FirstOrDefault((string value) => value.Equals("Off", System.StringComparison.OrdinalIgnoreCase)) ?? options.FirstOrDefault((string value) => value.Contains("Off", System.StringComparison.OrdinalIgnoreCase));
+		log.Msg("settings: grass options [" + string.Join(", ", options) + "]");
+		if (off != null && SetNamed(SettingType.Grass, off))
+		{
+			log.Msg("settings: grass set to \"" + off + "\" for VR");
+		}
+	}
+
+	private void VSyncOff()
+	{
+		string off = Options(SettingType.VSync).FirstOrDefault((string value) => value.Equals("Off", System.StringComparison.OrdinalIgnoreCase));
+		if (off != null && manager.m_settingData.TryGetValue(SettingType.VSync, out var current) && current != null && current.ToString() != off && SetNamed(SettingType.VSync, off))
+		{
+			log.Msg("settings: VSync off for VR");
+		}
+	}
+
+	private void ReadVibration()
+	{
+		try
+		{
+			if (!manager.m_settingData.TryGetValue(SettingType.GamepadVibration, out var value) || value == null)
+			{
+				return;
+			}
+			string text = value.ToString();
+			if (!(text == lastVibration))
+			{
+				lastVibration = text;
+				float userScale;
+				if (text.Contains("Off", System.StringComparison.OrdinalIgnoreCase))
+				{
+					userScale = 0f;
+				}
+				else
+				{
+					userScale = ((text.Contains("Light", System.StringComparison.OrdinalIgnoreCase) || text.Contains("Low", System.StringComparison.OrdinalIgnoreCase)) ? 0.5f : 1f);
+				}
+				Haptics.UserScale = userScale;
+				log.Msg($"settings: Vibration Intensity {text} (x{Haptics.UserScale:0.0})");
+			}
+		}
+		catch
+		{
+		}
+	}
+
+	private void GuardWindowMode()
+	{
+		try
+		{
+			if (manager.m_settingData.TryGetValue(SettingType.WindowMode, out var value) && value != null)
+			{
+				string text = value.ToString();
+				if ((text.Equals("Fullscreen", System.StringComparison.OrdinalIgnoreCase) || text.Contains("Exclusive", System.StringComparison.OrdinalIgnoreCase)) && SetNamed(SettingType.WindowMode, "Borderless"))
+				{
+					log.Msg("settings: window mode \"" + text + "\" is not used in VR; back to Borderless");
+				}
+			}
+		}
+		catch
+		{
+		}
+	}
+
+	private void HideFullscreenItem()
+	{
+		try
+		{
+			Il2CppReferenceArray<UnityEngine.Object> items = UnityEngine.Object.FindObjectsOfType(Il2CppType.Of<Toggle>());
+			System.Collections.Generic.List<string> seen = new System.Collections.Generic.List<string>();
+			int index = 0;
+			while (items != null && index < items.Length)
+			{
+				Toggle item = items[index]?.TryCast<Toggle>();
+				if ((object)item != null && !(item == null) && item.name.StartsWith("Item ", System.StringComparison.Ordinal))
+				{
+					TextMeshProUGUI label = item.GetComponentInChildren<TextMeshProUGUI>(includeInactive: true);
+					string text = (((object)label == null || label == null) ? "" : (label.text ?? "")).Trim();
+					seen.Add(item.name + "/" + text);
+					string name = item.name;
+					if (text.Replace(" ", "").Equals("Fullscreen", System.StringComparison.OrdinalIgnoreCase) || name.Replace(" ", "").EndsWith(":Fullscreen", System.StringComparison.OrdinalIgnoreCase))
+					{
+						RectTransform rect = item.transform.TryCast<RectTransform>();
+						if ((object)rect != null && rect.localScale != Vector3.zero)
+						{
+							rect.localScale = Vector3.zero;
+							(item.GetComponent<LayoutElement>() ?? item.gameObject.AddComponent<LayoutElement>()).ignoreLayout = true;
+							item.interactable = false;
+							if (fullscreenLogged++ < 3)
+							{
+								log.Msg("settings: Fullscreen entry \"" + name + "\" hidden");
+							}
+						}
+					}
+				}
+				index++;
+			}
+			if (seen.Count <= 0 || itemListsLogged >= 4)
+			{
+				return;
+			}
+			string joined = string.Join(", ", seen);
+			if (joined != lastItems)
+			{
+				lastItems = joined;
+				itemListsLogged++;
+				if (Diag.Verbose)
+				{
+					log.Msg("settings: open list items: " + joined);
+				}
+			}
+		}
+		catch (System.Exception ex)
+		{
+			if (fullscreenLogged++ < 3)
+			{
+				log.Msg($"settings: Fullscreen entry not hidden ({ex.GetType().Name}: {ex.Message})");
+			}
+		}
+	}
+
+	private string[] Options(SettingType type, bool unfiltered = false)
+	{
+		try
+		{
+			if (manager.m_settingData.TryGetValue(type, out var current) && current != null)
+			{
+				Il2CppSystem.Type valueType = current.GetIl2CppType();
+				if (valueType.IsEnum)
+				{
+					Il2CppStringArray names = Il2CppSystem.Enum.GetNames(valueType);
+					string[] enumNames = new string[names.Length];
+					for (int index = 0; index < names.Length; index++)
+					{
+						enumNames[index] = names[index] ?? "";
+					}
+					return enumNames;
+				}
+			}
+			UnfilteredOptions = unfiltered;
+			if (!manager.Manifest.TryGetValueProvider(type, out var provider, out var _) || provider == null)
+			{
+				return System.Array.Empty<string>();
+			}
+			ISettingTypeStrategy data = provider.Data;
+			Il2CppStringArray values = data?.TryCast<DropdownStrategy>()?.GetPresetDropdownValues() ?? data?.TryCast<WindowModeDropdownStrategy>()?.GetPresetDropdownValues();
+			if (values == null)
+			{
+				return System.Array.Empty<string>();
+			}
+			string[] list = new string[values.Length];
+			for (int i = 0; i < values.Length; i++)
+			{
+				list[i] = values[i] ?? "";
+			}
+			return list;
+		}
+		catch
+		{
+			return System.Array.Empty<string>();
+		}
+		finally
+		{
+			UnfilteredOptions = false;
+		}
+	}
+
+	private bool SetNamed(SettingType type, string name)
+	{
+		try
+		{
+			if (!manager.m_settingData.TryGetValue(type, out var current) || current == null)
+			{
+				log.Msg($"settings: {type} has no value to match; left alone");
+				return false;
+			}
+			Il2CppSystem.Type valueType = current.GetIl2CppType();
+			Il2CppSystem.Object value;
+			if (valueType.IsEnum)
+			{
+				value = Il2CppSystem.Enum.Parse(valueType, name);
+			}
+			else
+			{
+				if (!(valueType.FullName == "System.String"))
+				{
+					log.Msg($"settings: {type} holds a {valueType.FullName}; left alone");
+					return false;
+				}
+				value = Box(name);
+			}
+			if (value == null || value.GetIl2CppType().FullName != valueType.FullName)
+			{
+				return false;
+			}
+			return Set(type, value);
+		}
+		catch (System.Exception ex)
+		{
+			log.Msg($"settings: {type} = {name} not set ({ex.GetType().Name}: {ex.Message})");
+			return false;
+		}
+	}
+
+	private bool Set(SettingType type, Il2CppSystem.Object value)
+	{
+		try
+		{
+			KeepAlive.Add(value);
+			manager.SetValue(new UpdatedSettingValue(type, value));
+			return true;
+		}
+		catch (System.Exception ex)
+		{
+			log.Msg($"settings: {type} not set ({ex.GetType().Name}: {ex.Message})");
+			return false;
+		}
+	}
+
+	private static bool Storable(Il2CppSystem.Object value)
+	{
+		Il2CppSystem.Type type = value.GetIl2CppType();
+		bool flag = type.IsEnum;
+		if (!flag)
+		{
+			bool flag2;
+			switch (type.FullName)
+			{
+			case "System.String":
+			case "System.Int32":
+			case "System.Single":
+			case "System.Boolean":
+				flag2 = true;
+				break;
+			default:
+				flag2 = false;
+				break;
+			}
+			flag = flag2;
+		}
+		return flag;
+	}
+
+	private static string Text(Il2CppSystem.Object value)
+	{
+		switch (value.GetIl2CppType().FullName)
+		{
+		case "System.Single":
+			return value.Unbox<float>().ToString("R", CultureInfo.InvariantCulture);
+		case "System.Int32":
+			return value.Unbox<int>().ToString(CultureInfo.InvariantCulture);
+		case "System.Boolean":
+			if (!value.Unbox<bool>())
+			{
+				return "False";
+			}
+			return "True";
+		default:
+			return value.ToString();
+		}
+	}
+
+	private Il2CppSystem.Object? Parse(SettingType type, string text)
+	{
+		try
+		{
+			if (!manager.m_settingData.TryGetValue(type, out var current) || current == null)
+			{
+				return null;
+			}
+			Il2CppSystem.Type valueType = current.GetIl2CppType();
+			string name = valueType.FullName;
+			if (valueType.IsEnum)
+			{
+				return Il2CppSystem.Enum.Parse(valueType, text);
+			}
+			if (name == "System.String")
+			{
+				return Box(text);
+			}
+			if (name == "System.Int32" && int.TryParse(text, NumberStyles.Integer, CultureInfo.InvariantCulture, out var number))
+			{
+				return Boxed(ClassOf(current), number);
+			}
+			if (name == "System.Single" && float.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out var real))
+			{
+				return Boxed(ClassOf(current), System.BitConverter.SingleToInt32Bits(real));
+			}
+			if (name == "System.Boolean" && bool.TryParse(text, out var flag))
+			{
+				return Boxed(ClassOf(current), flag ? 1 : 0);
+			}
+		}
+		catch
+		{
+		}
+		return null;
+	}
+
+	private bool SetText(SettingType type, string text)
+	{
+		try
+		{
+			if (!manager.m_settingData.TryGetValue(type, out var current) || current == null)
+			{
+				return false;
+			}
+			Il2CppSystem.Type il2CppType = current.GetIl2CppType();
+			string name = il2CppType.FullName;
+			Il2CppSystem.Object value = null;
+			if (il2CppType.IsEnum || name == "System.String")
+			{
+				return SetNamed(type, text);
+			}
+			float real;
+			bool flag;
+			if (name == "System.Int32" && int.TryParse(text, NumberStyles.Integer, CultureInfo.InvariantCulture, out var number))
+			{
+				value = Boxed(ClassOf(current), number);
+			}
+			else if (name == "System.Single" && float.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out real))
+			{
+				value = Boxed(ClassOf(current), System.BitConverter.SingleToInt32Bits(real));
+			}
+			else if (name == "System.Boolean" && bool.TryParse(text, out flag))
+			{
+				value = Boxed(ClassOf(current), flag ? 1 : 0);
+			}
+			return value != null && Set(type, value);
+		}
+		catch (System.Exception ex)
+		{
+			log.Msg($"settings: saved {type}={text} not applied ({ex.GetType().Name})");
+			return false;
+		}
+	}
+
+	private static Il2CppSystem.Object BoxValue(int value)
+	{
+		return Boxed(Il2CppClassPointerStore<Il2CppSystem.Int32>.NativeClassPtr, value);
+	}
+
+	private static System.IntPtr ClassOf(Il2CppSystem.Object current)
+	{
+		return IL2CPP.il2cpp_object_get_class(current.Pointer);
+	}
+
+	private static Il2CppSystem.Object Key(SettingType type)
+	{
+		if (!keys.TryGetValue(type, out Il2CppSystem.Object key))
+		{
+			key = Il2CppSystem.Enum.ToObject(Il2CppType.Of<SettingType>(), (int)type);
+			keys[type] = key;
+		}
+		return key;
+	}
+
+	internal void Repair(Il2CppSystem.Collections.Generic.Dictionary<SettingType, Il2CppSystem.Object> data)
+	{
+		System.Collections.Generic.List<SettingType> bad = new System.Collections.Generic.List<SettingType>();
+		foreach (Il2CppSystem.Collections.Generic.KeyValuePair<SettingType, Il2CppSystem.Object> entry in data)
+		{
+			Il2CppSystem.Object value = entry.Value;
+			System.IntPtr klass = ((value == null || value.Pointer == System.IntPtr.Zero) ? System.IntPtr.Zero : Marshal.ReadIntPtr(value.Pointer));
+			if (goodClasses.Count < 64 && !active && klass != System.IntPtr.Zero)
+			{
+				goodClasses.Add(klass);
+			}
+			else if (goodClasses.Count > 0 && value != null && !goodClasses.Contains(klass))
+			{
+				bad.Add(entry.Key);
+			}
+		}
+		foreach (SettingType type in bad)
+		{
+			Il2CppSystem.Object replacement = ((flat.TryGetValue(type, out Il2CppSystem.Object kept) && kept != null && goodClasses.Contains(Marshal.ReadIntPtr(kept.Pointer))) ? kept : null);
+			if (repairs++ < 20)
+			{
+				log.Warning($"settings: {type}'s value was no longer a real object (class {Marshal.ReadIntPtr(data[type].Pointer):x}); " + ((replacement == null) ? "left as it was" : "your own value saved in its place"));
+			}
+			if (replacement != null)
+			{
+				data.Cast<IDictionary>()[Key(type)] = replacement;
+			}
+		}
+	}
+
+	internal void LearnClasses(Il2CppSystem.Collections.Generic.Dictionary<SettingType, Il2CppSystem.Object> data)
+	{
+		foreach (Il2CppSystem.Collections.Generic.KeyValuePair<SettingType, Il2CppSystem.Object> datum in data)
+		{
+			Il2CppSystem.Object value = datum.Value;
+			if (value != null && value.Pointer != System.IntPtr.Zero)
+			{
+				goodClasses.Add(Marshal.ReadIntPtr(value.Pointer));
+			}
+		}
+	}
+
+	private static Il2CppSystem.Object Boxed(System.IntPtr klass, int bits)
+	{
+		System.IntPtr memory = Marshal.AllocHGlobal(8);
+		try
+		{
+			Marshal.WriteInt64(memory, 0L);
+			Marshal.WriteInt32(memory, bits);
+			return new Il2CppSystem.Object(IL2CPP.il2cpp_value_box(klass, memory));
+		}
+		finally
+		{
+			Marshal.FreeHGlobal(memory);
+		}
+	}
+
+	private static Il2CppSystem.Object BoxValue(float value)
+	{
+		return Boxed(Il2CppClassPointerStore<Il2CppSystem.Single>.NativeClassPtr, System.BitConverter.SingleToInt32Bits(value));
+	}
+
+	private bool SameType(SettingType type, Il2CppSystem.Object value)
+	{
+		if (!manager.m_settingData.TryGetValue(type, out var current) || current == null)
+		{
+			return false;
+		}
+		bool flag = current.GetIl2CppType().FullName == value.GetIl2CppType().FullName;
+		if (!flag)
+		{
+			log.Msg($"settings: saved {type} is a {value.GetIl2CppType().FullName}, the game holds a {current.GetIl2CppType().FullName}; skipped");
+		}
+		return flag;
+	}
+
+	private static Il2CppSystem.Object Box(string value)
+	{
+		return new Il2CppSystem.Object(IL2CPP.ManagedStringToIl2Cpp(value));
+	}
+
+	private static Il2CppSystem.Object Box(bool value)
+	{
+		return Boxed(Il2CppClassPointerStore<Il2CppSystem.Boolean>.NativeClassPtr, value ? 1 : 0);
+	}
+
+	internal void BeforeGameSave(Il2CppSystem.Collections.Generic.Dictionary<SettingType, Il2CppSystem.Object> data)
+	{
+		swapped.Clear();
+		if (!active || data == null)
+		{
+			return;
+		}
+		try
+		{
+			WriteVr(data);
+			foreach (SettingType type in owned)
+			{
+				if (flat.TryGetValue(type, out Il2CppSystem.Object kept) && kept != null && data.TryGetValue(type, out Il2CppSystem.Object current) && current != null && !(current.GetIl2CppType().FullName != kept.GetIl2CppType().FullName))
+				{
+					swapped.Add((type, current));
+					data[type] = kept;
+				}
+			}
+			if (savesLogged++ < 5)
+			{
+				log.Msg($"settings: game saving its settings; {swapped.Count} VR setting(s) kept out of its save (in {Path.GetFileName(path)})");
+			}
+		}
+		catch (System.Exception ex)
+		{
+			log.Warning($"settings: save split failed ({ex.GetType().Name}: {ex.Message})");
+			AfterGameSave(data);
+		}
+	}
+
+	internal void AfterGameSave(Il2CppSystem.Collections.Generic.Dictionary<SettingType, Il2CppSystem.Object> data)
+	{
+		try
+		{
+			foreach (var item in swapped)
+			{
+				SettingType type = item.Type;
+				Il2CppSystem.Object value = item.Value;
+				data[type] = value;
+			}
+		}
+		catch (System.Exception ex)
+		{
+			log.Warning("settings: VR values not put back after the save (" + ex.GetType().Name + ")");
+		}
+		swapped.Clear();
+	}
+
+	internal bool FlatJson(SettingsSaveManager save, string vrJson, out string json)
+	{
+		json = "";
+		if (manager == null || string.IsNullOrEmpty(vrJson))
+		{
+			return false;
+		}
+		Il2CppSystem.Collections.Generic.Dictionary<SettingType, Il2CppSystem.Object> data = manager.m_settingData;
+		if (data != null && active)
+		{
+			WriteVr(data);
+		}
+		string text = vrJson;
+		int replaced = 0;
+		int missing = 0;
+		foreach (SettingType type in owned)
+		{
+			if (flat.TryGetValue(type, out Il2CppSystem.Object kept) && kept != null && Storable(kept))
+			{
+				string value = JsonValue(kept);
+				Match match = new Regex("\"" + type.ToString() + "\"\\s*:\\s*(\"(?:[^\"\\\\]|\\\\.)*\"|[^,}\\]]+)").Match(text);
+				if (!match.Success)
+				{
+					missing++;
+					continue;
+				}
+				Group group = match.Groups[1];
+				text = text.Substring(0, group.Index) + value + text.Substring(group.Index + group.Length);
+				replaced++;
+			}
+		}
+		json = text;
+		if (savesLogged++ < 5)
+		{
+			log.Msg($"settings: the game saved its settings; {replaced} value(s) written as your own (non-VR) ones" + ((missing > 0) ? $", {missing} not in its save" : "") + ", VR values kept in " + Path.GetFileName(path));
+		}
+		if (replaced <= 0)
+		{
+			return missing == 0;
+		}
+		return true;
+	}
+
+	private static string JsonValue(Il2CppSystem.Object value)
+	{
+		switch (value.GetIl2CppType().FullName)
+		{
+		case "System.Boolean":
+			if (!value.Unbox<bool>())
+			{
+				return "false";
+			}
+			return "true";
+		case "System.Int32":
+			return value.Unbox<int>().ToString(CultureInfo.InvariantCulture);
+		case "System.Single":
+		{
+			string number = value.Unbox<float>().ToString("R", CultureInfo.InvariantCulture);
+			if (!number.Contains('.') && !number.Contains('E'))
+			{
+				return number + ".0";
+			}
+			return number;
+		}
+		default:
+		{
+			string textValue = Text(value);
+			return "\"" + textValue.Replace("\\", "\\\\").Replace("\"", "\\\"") + "\"";
+		}
+		}
+	}
+
+	private void WriteVr(Il2CppSystem.Collections.Generic.Dictionary<SettingType, Il2CppSystem.Object> data)
+	{
+		try
+		{
+			System.Collections.Generic.List<(SettingType, Il2CppSystem.Object)> video = new System.Collections.Generic.List<(SettingType, Il2CppSystem.Object)>();
+			System.Collections.Generic.List<(SettingType, Il2CppSystem.Object)> gameplay = new System.Collections.Generic.List<(SettingType, Il2CppSystem.Object)>();
+			foreach (SettingType type in owned)
+			{
+				if (data.TryGetValue(type, out Il2CppSystem.Object value) && value != null)
+				{
+					(videoTypes.Contains(type) ? video : gameplay).Add((type, value));
+				}
+			}
+			foreach (var (type2, value2) in video.Concat(gameplay))
+			{
+				string now;
+				try
+				{
+					now = Text(value2);
+				}
+				catch
+				{
+					continue;
+				}
+				if (Diag.Verbose && lastValues.TryGetValue(type2, out string before) && before != now && changeLogs++ < 200)
+				{
+					log.Msg($"settings: VR {type2} {before} -> {now}");
+				}
+				lastValues[type2] = now;
+			}
+			System.Collections.Generic.List<string> videoLines = Lines(video, "# PowerWash VR video settings v2");
+			System.Collections.Generic.List<string> gameplayLines = Lines(gameplay, "# PowerWash VR gameplay settings v1");
+			string all = string.Join("\n", videoLines) + "\n" + string.Join("\n", gameplayLines);
+			if (!(all == lastWritten))
+			{
+				lastWritten = all;
+				Directory.CreateDirectory(Folder);
+				File.WriteAllLines(path, videoLines);
+				File.WriteAllLines(gameplayPath, gameplayLines);
+			}
+		}
+		catch (System.Exception ex)
+		{
+			log.Msg($"settings: VR settings files not written ({ex.GetType().Name}: {ex.Message})");
+		}
+	}
+
+	private static System.Collections.Generic.List<string> Lines(System.Collections.Generic.IEnumerable<(SettingType Type, Il2CppSystem.Object Value)> values, string? header)
+	{
+		System.Collections.Generic.List<string> lines = new System.Collections.Generic.List<string>();
+		if (header != null)
+		{
+			lines.Add(header);
+		}
+		foreach (var (type, value) in values)
+		{
+			if (Storable(value))
+			{
+				lines.Add($"{type}={Text(value)}");
+			}
+		}
+		return lines;
+	}
+
+	private static System.Collections.Generic.IEnumerable<(SettingType Type, string Text)> ReadLines(string file)
+	{
+		string[] array = File.ReadAllLines(file);
+		foreach (string line in array)
+		{
+			int split = line.IndexOf('=');
+			if (split > 0 && !line.StartsWith('#') && System.Enum.TryParse<SettingType>(line.Substring(0, split).Trim(), out var type))
+			{
+				SettingType item = type;
+				string text = line;
+				int num = split + 1;
+				yield return (Type: item, Text: text.Substring(num, text.Length - num).Trim());
+			}
+		}
+	}
+
+	internal bool RecoverFlat()
+	{
+		if (flatRecovered || active)
+		{
+			return true;
+		}
+		if (!File.Exists(markerPath) || !File.Exists(flatPath))
+		{
+			flatRecovered = true;
+			return true;
+		}
+		try
+		{
+			SettingsManager found = PwsScreenManager.Instance?.MainViewport?.CurrentState?.SettingsManager;
+			if (found == null || !found.Initialized)
+			{
+				return false;
+			}
+			SettingsSaveManager save = found.m_settingsSaveManager?.TryCast<SettingsSaveManager>();
+			if (save == null)
+			{
+				return false;
+			}
+			manager = found;
+			int restored = 0;
+			foreach (var item in ReadLines(flatPath))
+			{
+				SettingType type = item.Type;
+				string text = item.Text;
+				Il2CppSystem.Object value = Parse(type, text);
+				if (value != null && Set(type, value))
+				{
+					restored++;
+				}
+			}
+			bool saved = save.TrySave(found.m_settingData);
+			if (saved)
+			{
+				File.Delete(markerPath);
+			}
+			manager = null;
+			flatRecovered = true;
+			log.Msg($"settings: the last VR session did not finish; {restored} of your own setting(s) put back from {Path.GetFileName(flatPath)}{(saved ? " and saved" : " (not saved; tried again next start)")}");
+		}
+		catch (System.Exception ex)
+		{
+			flatRecovered = true;
+			manager = null;
+			log.Warning($"settings: your own settings not recovered ({ex.GetType().Name}: {ex.Message})");
+		}
+		return true;
+	}
+
+	internal void Shutdown()
+	{
+		Quitting = true;
+		if (active)
+		{
+			End();
+		}
+	}
+
+	private void End()
+	{
+		endedAt = Time.unscaledTime;
+		active = false;
+		Current = null;
+		if (manager == null)
+		{
+			return;
+		}
+		try
+		{
+			WriteVr(manager.m_settingData);
+			foreach (var (type, value) in flat)
+			{
+				if (value != null)
+				{
+					Set(type, value);
+				}
+			}
+			endedAt = Time.unscaledTime;
+			log.Msg("settings: VR stopped; the game's own settings are back in place (its settings file was not written in VR)");
+		}
+		catch (System.Exception ex)
+		{
+			log.Warning("settings: flat settings not restored (" + ex.GetType().Name + ")");
+		}
+	}
+
+	private void LogValues(string title)
+	{
+		try
+		{
+			Il2CppSystem.Collections.Generic.Dictionary<SettingType, Il2CppSystem.Object> data = manager.m_settingData;
+			System.Collections.Generic.List<string> parts = new System.Collections.Generic.List<string>();
+			foreach (SettingType type in owned)
+			{
+				parts.Add($"{type}={((data.TryGetValue(type, out var value) && value != null) ? value.ToString() : "-")}");
+			}
+			log.Msg("settings: " + title + ": " + string.Join(", ", parts));
+		}
+		catch
+		{
+		}
+	}
+
+	private void Relabel(Settings settings)
+	{
+		try
+		{
+			Il2CppReferenceArray<UnityEngine.Object> tabs = UnityEngine.Object.FindObjectsOfType(Il2CppType.Of<TabButton>());
+			int index = 0;
+			while (tabs != null && index < tabs.Length)
+			{
+				TabButton tab = tabs[index]?.TryCast<TabButton>();
+				TextMeshProUGUI text = tab?.m_text;
+				if ((object)tab != null && (object)text != null && !(text == null))
+				{
+					string current = text.text?.Trim() ?? "";
+					string renamed = current.ToUpperInvariant() switch
+					{
+						"VIDEO" => "VR VIDEO", 
+						"CONTROLS" => "VR CONTROLS", 
+						"GAMEPLAY" => "VR SETTINGS", 
+						_ => null, 
+					};
+					if (renamed != null)
+					{
+						LocalizeStringEvent localizer = tab.m_localizedText;
+						if ((object)localizer != null && localizer != null && localizer.enabled)
+						{
+							localizer.enabled = false;
+						}
+						text.text = (char.IsLower(current.LastOrDefault()) ? Title(renamed) : renamed);
+						if (Diag.Verbose)
+						{
+							log.Msg("settings: tab \"" + current + "\" renamed");
+						}
+					}
+				}
+				index++;
+			}
+			this.settings = settings;
+			ControlsPage();
+			SettingsPage();
+			VideoPage();
+			GeneralPage();
+			HideRow(SettingType.VSync);
+			HideRow(SettingType.SplitScreenStereo);
+			RelabelRow(SettingType.RenderScale, "Render Scale (Restart Required)");
+		}
+		catch (System.Exception ex)
+		{
+			if (relabelWarnings++ < 3)
+			{
+				log.Msg($"settings: relabel failed ({ex.GetType().Name}: {ex.Message})");
+			}
+		}
+	}
+
+	private void GeneralPage()
+	{
+		if (settings == null)
+		{
+			return;
+		}
+		SettingUIElement anchor = null;
+		Il2CppReferenceArray<UnityEngine.Object> rows = UnityEngine.Object.FindObjectsOfType(Il2CppType.Of<SettingUIElement>());
+		int index = 0;
+		while (rows != null && index < rows.Length)
+		{
+			SettingUIElement row = rows[index]?.TryCast<SettingUIElement>();
+			if ((object)row != null && row != null && System.Array.IndexOf(GeneralTypes, row.m_type) >= 0 && !row.gameObject.name.StartsWith("PowerWashVR", System.StringComparison.Ordinal))
+			{
+				anchor = row;
+				break;
+			}
+			index++;
+		}
+		Transform container = anchor?.transform.parent;
+		if ((object)container != null)
+		{
+			BuildRows(generalRows, container, 0);
+		}
+	}
+
+	private static int Nearest(float[] values, float current)
+	{
+		int best = 0;
+		for (int index = 1; index < values.Length; index++)
+		{
+			if (Mathf.Abs(values[index] - current) < Mathf.Abs(values[best] - current))
+			{
+				best = index;
+			}
+		}
+		return best;
+	}
+
+	private void ControlsPage()
+	{
+		SettingUIElement presets = Row(SettingType.ControlPresets);
+		if ((object)presets == null || settings == null)
+		{
+			return;
+		}
+		Transform container = presets.transform.parent;
+		if ((object)container != null)
+		{
+			BuildRows(controlRows, container, 0);
+			System.Collections.Generic.List<Transform> kept = (from row in controlRows
+				where row.Alive
+				select row.Row.transform).ToList();
+			int hidden = Isolate(kept);
+			if (kept.Count > 0)
+			{
+				Fill(kept[0]);
+			}
+			if (Diag.Verbose && hidden > 0 && pagesLogged++ < 10)
+			{
+				log.Msg($"settings: VR CONTROLS page: {hidden} other item(s) hidden");
+			}
+		}
+	}
+
+	private void Fill(Transform row)
+	{
+		Il2CppSystem.Type pageType = Il2CppType.Of<TabPage>();
+		ScrollRect scroll = null;
+		Transform node = row.parent;
+		while ((object)node != null && node != null)
+		{
+			Component found = node.GetComponent(pageType);
+			if ((object)found != null && found != null)
+			{
+				break;
+			}
+			Transform up = node.parent;
+			if ((object)up != null && up != null)
+			{
+				Component pageAbove = up.GetComponent(pageType);
+				if ((object)pageAbove != null && pageAbove != null)
+				{
+					break;
+				}
+			}
+			if ((object)scroll == null)
+			{
+				scroll = node.GetComponent<ScrollRect>();
+			}
+			if ((object)scroll != null)
+			{
+				RectTransform rect = node.TryCast<RectTransform>();
+				if ((object)rect != null)
+				{
+					if (rect.anchorMin != Vector2.zero || rect.anchorMax != Vector2.one || rect.offsetMin != Vector2.zero || rect.offsetMax != Vector2.zero)
+					{
+						rect.anchorMin = Vector2.zero;
+						rect.anchorMax = Vector2.one;
+						rect.offsetMin = Vector2.zero;
+						rect.offsetMax = Vector2.zero;
+					}
+					LayoutElement layout = node.GetComponent<LayoutElement>() ?? node.gameObject.AddComponent<LayoutElement>();
+					if (layout.flexibleHeight < 1f)
+					{
+						layout.flexibleHeight = 1f;
+						layout.preferredHeight = -1f;
+						layout.minHeight = -1f;
+					}
+				}
+			}
+			node = node.parent;
+		}
+		if (!filledLogged && (object)scroll != null)
+		{
+			filledLogged = true;
+			log.Msg("settings: VR CONTROLS list \"" + scroll.name + "\" stretched to the page");
+		}
+	}
+
+	private Transform? MainList(Transform row)
+	{
+		Il2CppSystem.Type pageType = Il2CppType.Of<TabPage>();
+		Transform page = null;
+		Transform node = row;
+		while ((object)node != null && node != null)
+		{
+			Component found = node.GetComponent(pageType);
+			if ((object)found != null && found != null)
+			{
+				page = node;
+				break;
+			}
+			node = node.parent;
+		}
+		if ((object)page == null || !page.gameObject.activeInHierarchy)
+		{
+			return null;
+		}
+		ScrollRect best = null;
+		float bestHeight = 0f;
+		Il2CppArrayBase<ScrollRect> lists = page.GetComponentsInChildren<ScrollRect>(includeInactive: false);
+		if (!controlsContainerLogged)
+		{
+			System.Collections.Generic.List<string> chain = new System.Collections.Generic.List<string>();
+			Transform node2 = row;
+			while ((object)node2 != null && node2 != null && node2.Pointer != page.Pointer)
+			{
+				chain.Add($"{node2.name}{(node2.gameObject.activeSelf ? "" : " (off)")}[{node2.childCount}]");
+				node2 = node2.parent;
+			}
+			log.Msg("settings: controls page \"" + page.name + "\": presets row path " + string.Join(" < ", chain));
+			int index = 0;
+			while (lists != null && index < lists.Length)
+			{
+				ScrollRect list = lists[index];
+				if ((object)list != null && !(list == null))
+				{
+					RectTransform view = (((object)list.viewport != null && list.viewport != null) ? list.viewport : list.transform.TryCast<RectTransform>());
+					log.Msg($"settings:   list \"{list.name}\" view {view?.rect.height ?? 0f:0} tall, content \"{list.content?.name}\" with {list.content?.childCount ?? 0} item(s), active {list.isActiveAndEnabled}");
+				}
+				index++;
+			}
+		}
+		int index2 = 0;
+		while (lists != null && index2 < lists.Length)
+		{
+			ScrollRect list2 = lists[index2];
+			if ((object)list2 != null && !(list2 == null) && (object)list2.content != null && !(list2.content == null) && list2.vertical && list2.isActiveAndEnabled)
+			{
+				float height = (((object)list2.viewport != null && list2.viewport != null) ? list2.viewport : list2.transform.TryCast<RectTransform>())?.rect.height ?? 0f;
+				if (height > bestHeight)
+				{
+					bestHeight = height;
+					best = list2;
+				}
+			}
+			index2++;
+		}
+		if (!controlsContainerLogged)
+		{
+			controlsContainerLogged = true;
+			log.Msg($"settings: VR CONTROLS rows go into \"{(((object)best == null) ? row.parent.name : best.content.name)}\" ({(((object)best == null) ? "the presets box" : $"scroll list {bestHeight:0} tall")})");
+		}
+		return best?.content;
+	}
+
+	private void SettingsPage()
+	{
+		SettingUIElement vibration = Row(SettingType.GamepadVibration);
+		if ((object)vibration == null || settings == null)
+		{
+			return;
+		}
+		SettingUIElement anchor = null;
+		Il2CppReferenceArray<UnityEngine.Object> rows = UnityEngine.Object.FindObjectsOfType(Il2CppType.Of<SettingUIElement>());
+		int index = 0;
+		while (rows != null && index < rows.Length)
+		{
+			SettingUIElement row = rows[index]?.TryCast<SettingUIElement>();
+			if ((object)row != null && row != null && row.m_type != SettingType.GamepadVibration && gameplayTypes.Contains(row.m_type))
+			{
+				anchor = row;
+				break;
+			}
+			index++;
+		}
+		Transform container = anchor?.transform.parent ?? vibration.transform.parent;
+		if ((object)container != null)
+		{
+			if (vibration.transform.parent.Pointer != container.Pointer)
+			{
+				vibration.transform.SetParent(container, worldPositionStays: false);
+				vibration.transform.SetAsFirstSibling();
+				log.Msg("settings: Vibration Intensity moved onto the VR SETTINGS page");
+			}
+			if (!vibration.gameObject.activeSelf)
+			{
+				vibration.gameObject.SetActive(value: true);
+			}
+			LocalizeStringEvent option = vibration.m_option;
+			TextMeshProUGUI label = (((object)option == null || option == null) ? null : option.GetComponent<TextMeshProUGUI>());
+			if ((object)label != null && label != null && label.text != "Vibration Intensity")
+			{
+				option.enabled = false;
+				label.text = "Vibration Intensity";
+			}
+			BuildRows(settingRows, container, vibration.transform.GetSiblingIndex() + 1);
+			int hidden = Isolate((from modRow in settingRows
+				where modRow.Alive
+				select modRow.Row.transform).Append(vibration.transform));
+			if (Diag.Verbose && hidden > 0 && pagesLogged++ < 10)
+			{
+				log.Msg($"settings: VR SETTINGS page: {hidden} other item(s) hidden");
+			}
+		}
+	}
+
+	private void VideoPage()
+	{
+		if (settings == null)
+		{
+			return;
+		}
+		SettingUIElement anchor = null;
+		Il2CppReferenceArray<UnityEngine.Object> rows = UnityEngine.Object.FindObjectsOfType(Il2CppType.Of<SettingUIElement>());
+		int index = 0;
+		while (rows != null && index < rows.Length)
+		{
+			SettingUIElement row = rows[index]?.TryCast<SettingUIElement>();
+			if ((object)row != null && row != null && videoTypes.Contains(row.m_type) && !row.gameObject.name.StartsWith("PowerWashVR", System.StringComparison.Ordinal))
+			{
+				Transform parent = row.transform.parent;
+				if ((object)parent != null && ((object)anchor == null || parent.childCount > anchor.transform.parent.childCount))
+				{
+					anchor = row;
+				}
+			}
+			index++;
+		}
+		Transform container = anchor?.transform.parent;
+		if ((object)container != null)
+		{
+			BuildRows(videoRows, container, 0);
+		}
+	}
+
+	private void BuildRows(ModRow[] specs, Transform container, int start)
+	{
+		int wanted = start;
+		foreach (ModRow spec in specs)
+		{
+			if (!spec.Alive)
+			{
+				Build(spec, container);
+			}
+			if (spec.Alive)
+			{
+				Transform row = spec.Row.transform;
+				if (row.parent.Pointer != container.Pointer)
+				{
+					row.SetParent(container, worldPositionStays: false);
+				}
+				if (row.GetSiblingIndex() != wanted)
+				{
+					row.SetSiblingIndex(wanted);
+				}
+				if (!spec.Row.activeSelf)
+				{
+					spec.Row.SetActive(value: true);
+				}
+				Show(spec);
+				wanted++;
+			}
+		}
+	}
+
+	private SettingUIElement? Template(RowKind kind)
+	{
+		Il2CppReferenceArray<UnityEngine.Object> all = Resources.FindObjectsOfTypeAll(kind switch
+		{
+			RowKind.Dropdown => Il2CppType.Of<SettingDropdown>(), 
+			RowKind.Slider => Il2CppType.Of<SettingSlider>(), 
+			_ => Il2CppType.Of<SettingToggle>(), 
+		});
+		int index = 0;
+		while (all != null && index < all.Length)
+		{
+			SettingUIElement candidate = all[index]?.TryCast<SettingUIElement>();
+			if ((object)candidate != null && !(candidate == null) && candidate.gameObject.scene.IsValid() && !candidate.gameObject.name.StartsWith("PowerWashVR", System.StringComparison.Ordinal) && (object)candidate.TryCast<SettingLanguageDropdown>() == null)
+			{
+				bool flag;
+				switch (kind)
+				{
+				case RowKind.Dropdown:
+				{
+					FuturDropdown dropdown = candidate.TryCast<SettingDropdown>()?.m_dropdown;
+					flag = (object)dropdown != null && dropdown != null;
+					break;
+				}
+				case RowKind.Slider:
+				{
+					Slider slider = candidate.TryCast<SettingSlider>()?.m_slider;
+					flag = (object)slider != null && slider != null;
+					break;
+				}
+				default:
+				{
+					Toggle toggle = candidate.TryCast<SettingToggle>()?.m_toggle;
+					flag = (object)toggle != null && toggle != null;
+					break;
+				}
+				}
+				if (flag)
+				{
+					return candidate;
+				}
+			}
+			index++;
+		}
+		return null;
+	}
+
+	private void Build(ModRow spec, Transform parent)
+	{
+		SettingUIElement template = Template(spec.Kind);
+		if ((object)template == null)
+		{
+			if (templateMissingLogged.Add(spec.Kind.ToString()))
+			{
+				log.Msg($"settings: no {spec.Kind} row to copy for the mod's rows yet");
+			}
+			return;
+		}
+		GameObject holder = new GameObject("PowerWashVR Holder");
+		holder.SetActive(value: false);
+		try
+		{
+			GameObject copy = UnityEngine.Object.Instantiate(template.gameObject, holder.transform, worldPositionStays: false);
+			copy.name = "PowerWashVR " + spec.Label;
+			SettingUIElement component = copy.GetComponent<SettingUIElement>();
+			TextMeshProUGUI label = component?.m_option?.GetComponent<TextMeshProUGUI>();
+			Toggle toggle = component?.TryCast<SettingToggle>()?.m_toggle;
+			FuturDropdown dropdown = component?.TryCast<SettingDropdown>()?.m_dropdown;
+			Slider slider = component?.TryCast<SettingSlider>()?.m_slider;
+			TMP_Text valueText = null;
+			if (spec.Kind == RowKind.Slider)
+			{
+				Il2CppArrayBase<TMP_Text> texts = copy.GetComponentsInChildren<TMP_Text>(includeInactive: true);
+				int index = 0;
+				while (texts != null && index < texts.Length)
+				{
+					TMP_Text text = texts[index];
+					if ((object)text != null && !(text == null) && ((object)label == null || !(text.Pointer == label.Pointer)) && (text.text ?? "").Any(char.IsDigit))
+					{
+						valueText = text;
+						break;
+					}
+					index++;
+				}
+			}
+			Il2CppArrayBase<SettingUIElement> bound = copy.GetComponentsInChildren<SettingUIElement>(includeInactive: true);
+			int index2 = 0;
+			while (bound != null && index2 < bound.Length)
+			{
+				UnityEngine.Object.DestroyImmediate(bound[index2]);
+				index2++;
+			}
+			Il2CppArrayBase<LocalizeStringEvent> localizers = copy.GetComponentsInChildren<LocalizeStringEvent>(includeInactive: true);
+			int index3 = 0;
+			while (localizers != null && index3 < localizers.Length)
+			{
+				UnityEngine.Object.DestroyImmediate(localizers[index3]);
+				index3++;
+			}
+			copy.transform.SetParent(parent, worldPositionStays: false);
+			copy.SetActive(value: true);
+			if ((object)label != null && label != null)
+			{
+				label.text = spec.Label;
+			}
+			if ((object)toggle != null && toggle != null)
+			{
+				toggle.interactable = true;
+			}
+			if ((object)dropdown != null && dropdown != null)
+			{
+				dropdown.ClearOptions();
+				Il2CppSystem.Collections.Generic.List<string> options = new Il2CppSystem.Collections.Generic.List<string>();
+				string[] options2 = spec.Options;
+				foreach (string option in options2)
+				{
+					options.Add(option);
+				}
+				dropdown.AddOptions(options);
+				dropdown.interactable = true;
+			}
+			if ((object)slider != null && slider != null)
+			{
+				slider.minValue = spec.Min;
+				slider.maxValue = spec.Max;
+				slider.wholeNumbers = true;
+				slider.interactable = true;
+			}
+			spec.Row = copy;
+			spec.Toggle = toggle;
+			spec.Dropdown = dropdown;
+			spec.Slider = slider;
+			spec.Text = label;
+			spec.ValueText = valueText;
+			spec.LastIndex = -1;
+			spec.LastValue = float.NaN;
+			Show(spec);
+			if (Diag.Verbose)
+			{
+				log.Msg($"settings: \"{spec.Label}\" {spec.Kind.ToString().ToLowerInvariant()} row added (copied from \"{template.name}\", label {(((object)label == null) ? "missing" : "found")}" + ((spec.Kind == RowKind.Slider) ? (", value text " + (((object)valueText == null) ? "missing" : "found")) : "") + ")");
+			}
+		}
+		catch (System.Exception ex)
+		{
+			log.Msg($"settings: \"{spec.Label}\" row not added ({ex.GetType().Name}: {ex.Message})");
+		}
+		finally
+		{
+			UnityEngine.Object.Destroy(holder);
+		}
+	}
+
+	private void Show(ModRow spec)
+	{
+		if (settings == null)
+		{
+			return;
+		}
+		if ((object)spec.Text != null && spec.Text != null && spec.Text.text != spec.Label)
+		{
+			spec.Text.text = spec.Label;
+		}
+		switch (spec.Kind)
+		{
+		case RowKind.Toggle:
+			if ((object)spec.Toggle != null && spec.Toggle != null)
+			{
+				bool on = spec.On(settings);
+				if (spec.Toggle.isOn != on)
+				{
+					spec.Toggle.SetIsOnWithoutNotify(on);
+				}
+			}
+			break;
+		case RowKind.Dropdown:
+			if ((object)spec.Dropdown != null && spec.Dropdown != null)
+			{
+				int index = spec.GetIndex(settings);
+				if (spec.Dropdown.value != index)
+				{
+					spec.Dropdown.SetValueWithoutNotify(index);
+				}
+				spec.LastIndex = index;
+			}
+			break;
+		case RowKind.Slider:
+			if ((object)spec.Slider != null && spec.Slider != null)
+			{
+				float value = Mathf.Clamp(spec.GetValue(settings), spec.Min, spec.Max);
+				if (Mathf.Abs(spec.Slider.value - value) > 0.01f)
+				{
+					spec.Slider.SetValueWithoutNotify(value);
+				}
+				spec.LastValue = value;
+				if ((object)spec.ValueText != null && spec.ValueText != null)
+				{
+					spec.ValueText.text = spec.Format(value);
+				}
+			}
+			break;
+		}
+	}
+
+	private void PollRows()
+	{
+		if (settings == null)
+		{
+			return;
+		}
+		foreach (ModRow spec in controlRows.Concat(settingRows).Concat(videoRows).Concat(generalRows))
+		{
+			if (!spec.Alive)
+			{
+				continue;
+			}
+			try
+			{
+				if (spec.Kind != RowKind.Dropdown)
+				{
+					goto IL_00db;
+				}
+				TMP_Dropdown dropdown = spec.Dropdown;
+				if ((object)dropdown == null || !(dropdown != null))
+				{
+					goto IL_00db;
+				}
+				int index = dropdown.value;
+				if (index != spec.LastIndex && index >= 0 && index < spec.Options.Length)
+				{
+					spec.SetIndex(settings, index);
+					spec.LastIndex = index;
+					log.Msg("settings: " + spec.Label + " -> " + spec.Options[index]);
+				}
+				continue;
+				IL_00db:
+				if (spec.Kind != RowKind.Slider)
+				{
+					continue;
+				}
+				Slider slider = spec.Slider;
+				if ((object)slider == null || !(slider != null))
+				{
+					continue;
+				}
+				float value = Mathf.Round(slider.value);
+				if (float.IsNaN(spec.LastValue) || Mathf.Abs(value - spec.LastValue) > 0.5f)
+				{
+					spec.SetValue(settings, value);
+					spec.LastValue = value;
+					if ((object)spec.ValueText != null && spec.ValueText != null)
+					{
+						spec.ValueText.text = spec.Format(value);
+					}
+					if (sliderLogs++ < 40)
+					{
+						log.Msg("settings: " + spec.Label + " -> " + spec.Format(value));
+					}
+				}
+			}
+			catch
+			{
+			}
+		}
+	}
+
+	private static SettingUIElement? Row(SettingType type)
+	{
+		Il2CppReferenceArray<UnityEngine.Object> rows = UnityEngine.Object.FindObjectsOfType(Il2CppType.Of<SettingUIElement>());
+		int index = 0;
+		while (rows != null && index < rows.Length)
+		{
+			SettingUIElement row = rows[index]?.TryCast<SettingUIElement>();
+			if ((object)row != null && row != null && row.m_type == type)
+			{
+				return row;
+			}
+			index++;
+		}
+		return null;
+	}
+
+	private void RelabelRow(SettingType type, string label)
+	{
+		SettingUIElement row = Row(type);
+		if ((object)row == null)
+		{
+			return;
+		}
+		LocalizeStringEvent option = row.m_option;
+		TextMeshProUGUI text = (((object)option != null && option != null) ? option.GetComponent<TextMeshProUGUI>() : null);
+		if ((object)text == null || text == null)
+		{
+			Il2CppArrayBase<TextMeshProUGUI> texts = row.GetComponentsInChildren<TextMeshProUGUI>(includeInactive: true);
+			text = ((texts != null && texts.Length > 0) ? texts[0] : null);
+		}
+		if ((object)text != null && !(text == null) && !(text.text == label))
+		{
+			LocalizeStringEvent localizer = text.GetComponent<LocalizeStringEvent>();
+			if ((object)localizer != null && localizer != null && localizer.enabled)
+			{
+				localizer.enabled = false;
+			}
+			string was = text.text;
+			text.text = label;
+			if (relabelLogs++ < 3)
+			{
+				log.Msg($"settings: \"{was}\" row renamed \"{label}\"");
+			}
+		}
+	}
+
+	private static void HideRow(SettingType type)
+	{
+		SettingUIElement row = Row(type);
+		if ((object)row != null && row.gameObject.activeSelf)
+		{
+			row.gameObject.SetActive(value: false);
+		}
+	}
+
+	private static int Isolate(System.Collections.Generic.IEnumerable<Transform> keepRows)
+	{
+		Il2CppSystem.Type pageType = Il2CppType.Of<TabPage>();
+		HashSet<System.IntPtr> keep = new HashSet<System.IntPtr>();
+		System.Collections.Generic.List<Transform> parents = new System.Collections.Generic.List<Transform>();
+		Transform page = null;
+		foreach (Transform keepRow in keepRows)
+		{
+			Transform node = keepRow;
+			while ((object)node != null && node != null)
+			{
+				keep.Add(node.Pointer);
+				Component found = node.GetComponent(pageType);
+				if ((object)found != null && found != null)
+				{
+					page = node;
+					break;
+				}
+				Transform parent = node.parent;
+				if ((object)parent != null && parent != null && !parents.Any((Transform known) => known.Pointer == parent.Pointer))
+				{
+					parents.Add(parent);
+				}
+				node = node.parent;
+			}
+		}
+		if ((object)page == null)
+		{
+			return 0;
+		}
+		int hidden = 0;
+		foreach (Transform parent2 in parents)
+		{
+			for (int index = 0; index < parent2.childCount; index++)
+			{
+				Transform child = parent2.GetChild(index);
+				if ((object)child != null && !(child == null) && !keep.Contains(child.Pointer) && child.gameObject.activeSelf)
+				{
+					child.gameObject.SetActive(value: false);
+					hidden++;
+				}
+			}
+		}
+		return hidden;
+	}
+
+	internal bool Click(GameObject target)
+	{
+		if (settings == null)
+		{
+			return false;
+		}
+		foreach (ModRow spec in controlRows.Concat(settingRows).Concat(videoRows).Concat(generalRows))
+		{
+			if (!spec.Alive || spec.Kind != RowKind.Toggle)
+			{
+				continue;
+			}
+			Transform node = target.transform;
+			while ((object)node != null && node != null)
+			{
+				if (!(node.Pointer != spec.Row.transform.Pointer))
+				{
+					spec.Flip(settings);
+					Show(spec);
+					log.Msg("settings: " + spec.Label + " -> " + (spec.On(settings) ? "On" : "Off"));
+					return true;
+				}
+				node = node.parent;
+			}
+		}
+		return false;
+	}
+
+	private static string Title(string text)
+	{
+		return string.Join(" ", from word in text.Split(' ')
+			select (!(word == "VR")) ? (word[0] + word.Substring(1, word.Length - 1).ToLowerInvariant()) : word);
+	}
 }

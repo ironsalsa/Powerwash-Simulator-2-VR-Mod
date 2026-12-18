@@ -1,207 +1,222 @@
+using System;
+using Il2CppFuturLab.PW2.TexturePainter;
 using Il2CppFuturLab.PW2.UI.Widgets.HUD;
+using Il2CppInterop.Runtime.InteropTypes.Arrays;
 using MelonLoader;
 using UnityEngine;
 using UnityEngine.UI;
 
 namespace PowerWashVR.Game;
 
-// The game's task finder: when only a few things are left to clean, it marks
-// the nearest one with an icon on the flat screen. In VR that screen is not
-// shown, so the same icon is drawn in the world over that part, always on top
-// and the same size at any distance. The game still decides when it shows and
-// which part it marks (its widget's visibility and target are read).
 internal sealed class TaskMarker
 {
-    private readonly MelonLogger.Instance log;
-    private TaskFinderWidget? widget;
-    private float nextSearch;
-    private GameObject? root;
-    private Transform? rootTransform;
-    private Image? image;
-    private IntPtr targetFor, spriteFor;
-    private Vector3 targetCentre;
-    private bool shown;
-    private int logs;
+	private readonly MelonLogger.Instance log;
 
-    internal TaskMarker(MelonLogger.Instance log)
-    {
-        this.log = log;
-    }
+	private TaskFinderWidget? widget;
 
-    internal void Update(PlayerRig rig, GameState state)
-    {
-        var target = Target(state);
-        if (target is null || rig.CameraTransform is null)
-        {
-            Show(false);
-            return;
-        }
+	private float nextSearch;
 
-        if (target.Pointer != targetFor)
-        {
-            targetFor = target.Pointer;
-            targetCentre = Centre(target);
-            if (logs++ < 10)
-                log.Msg($"task marker: on \"{target.name}\"");
-        }
+	private GameObject? root;
 
-        Ensure();
-        Sprite();
-        Show(true);
-        Face(rig);
-    }
+	private Transform? rootTransform;
 
-    // Just before drawing: turned to the head again.
-    internal void Reapply(PlayerRig rig)
-    {
-        if (shown)
-            Face(rig);
-    }
+	private Image? image;
 
-    private Transform? Target(GameState state)
-    {
-        if (state.Mode != UiMode.Gameplay)
-            return null;
-        try
-        {
-            if ((widget is null || widget == null) && Time.unscaledTime >= nextSearch)
-            {
-                nextSearch = Time.unscaledTime + 1f;
-                widget = UnityEngine.Object.FindObjectOfType<TaskFinderWidget>();
-            }
+	private IntPtr targetFor;
 
-            if (widget is null || widget == null)
-                return null;
-            var group = widget.m_canvasGroup;
-            if (group is not null && group != null && group.alpha < 0.01f)
-                return null;
-            var marker = widget.m_marker;
-            var washTarget = marker is null || marker == null ? null : marker.m_target;
-            if (washTarget is null || washTarget == null || !washTarget.gameObject.activeInHierarchy)
-                return null;
-            return washTarget.transform;
-        }
-        catch
-        {
-            return null;
-        }
-    }
+	private IntPtr spriteFor;
 
-    // The middle of the part's renderers (its pivot may be anywhere).
-    private static Vector3 Centre(Transform target)
-    {
-        try
-        {
-            var renderers = target.GetComponentsInChildren<Renderer>(false);
-            var any = false;
-            var bounds = new Bounds();
-            for (var index = 0; renderers is not null && index < renderers.Length; index++)
-            {
-                var renderer = renderers[index];
-                if (renderer is null || renderer == null || !renderer.enabled)
-                    continue;
-                if (!any)
-                {
-                    bounds = renderer.bounds;
-                    any = true;
-                }
-                else
-                {
-                    bounds.Encapsulate(renderer.bounds);
-                }
-            }
+	private Vector3 targetCentre;
 
-            if (any)
-                return bounds.center;
-        }
-        catch
-        {
-            // The pivot then.
-        }
+	private bool shown;
 
-        return target.position;
-    }
+	private int logs;
 
-    private void Ensure()
-    {
-        if (root is not null && root != null)
-            return;
+	internal TaskMarker(MelonLogger.Instance log)
+	{
+		this.log = log;
+	}
 
-        root = new GameObject("PowerWashVR Task Marker");
-        root.layer = Props.UiLayer;
-        UnityEngine.Object.DontDestroyOnLoad(root);
-        var canvas = root.AddComponent<Canvas>();
-        canvas.renderMode = RenderMode.WorldSpace;
-        canvas.sortingOrder = 20;
-        var rect = root.GetComponent<RectTransform>();
-        rect.sizeDelta = new Vector2(100f, 100f);
-        rootTransform = root.transform;
+	internal void Update(PlayerRig rig, GameState state)
+	{
+		Transform target = Target(state);
+		if ((object)target == null || (object)rig.CameraTransform == null)
+		{
+			Show(show: false);
+			return;
+		}
+		if (target.Pointer != targetFor)
+		{
+			targetFor = target.Pointer;
+			targetCentre = Centre(target);
+			if (logs++ < 10)
+			{
+				log.Msg("task marker: on \"" + target.name + "\"");
+			}
+		}
+		Ensure();
+		Sprite();
+		Show(show: true);
+		Face(rig);
+	}
 
-        var icon = new GameObject("Icon");
-        icon.layer = Props.UiLayer;
-        icon.transform.SetParent(rootTransform, false);
-        image = icon.AddComponent<Image>();
-        image.raycastTarget = false;
-        image.preserveAspect = true;
-        image.color = new Color(1f, 0.55f, 0.1f, 1f);
-        var iconRect = icon.GetComponent<RectTransform>();
-        iconRect.sizeDelta = new Vector2(100f, 100f);
-        // Drawn over walls and dirt alike, like the game's flat marker.
-        try
-        {
-            var material = new Material(Graphic.defaultGraphicMaterial);
-            material.SetInt("unity_GUIZTestMode", (int)UnityEngine.Rendering.CompareFunction.Always);
-            image.material = material;
-        }
-        catch
-        {
-            // Depth-tested then.
-        }
+	internal void Reapply(PlayerRig rig)
+	{
+		if (shown)
+		{
+			Face(rig);
+		}
+	}
 
-        root.SetActive(false);
-    }
+	private Transform? Target(GameState state)
+	{
+		if (state.Mode != UiMode.Gameplay)
+		{
+			return null;
+		}
+		try
+		{
+			if (((object)widget == null || widget == null) && Time.unscaledTime >= nextSearch)
+			{
+				nextSearch = Time.unscaledTime + 1f;
+				widget = UnityEngine.Object.FindObjectOfType<TaskFinderWidget>();
+			}
+			if ((object)widget == null || widget == null)
+			{
+				return null;
+			}
+			CanvasGroup group = widget.m_canvasGroup;
+			if ((object)group != null && group != null && group.alpha < 0.01f)
+			{
+				return null;
+			}
+			TaskFinderMarker marker = widget.m_marker;
+			WashTarget washTarget = (((object)marker == null || marker == null) ? null : marker.m_target);
+			if ((object)washTarget == null || washTarget == null || !washTarget.gameObject.activeInHierarchy)
+			{
+				return null;
+			}
+			return washTarget.transform;
+		}
+		catch
+		{
+			return null;
+		}
+	}
 
-    // The game's own icon (the furniture one for furniture).
-    private void Sprite()
-    {
-        try
-        {
-            var source = widget?.m_marker?.m_markerIcon;
-            var sprite = source is null || source == null ? null : source.sprite;
-            if (image is null || sprite is null || sprite == null || sprite.Pointer == spriteFor)
-                return;
-            spriteFor = sprite.Pointer;
-            image.sprite = sprite;
-            image.color = source!.color.a > 0.01f ? new Color(source.color.r, source.color.g, source.color.b, 1f) : Color.white;
-        }
-        catch
-        {
-            // The plain square then.
-        }
-    }
+	private static Vector3 Centre(Transform target)
+	{
+		try
+		{
+			Il2CppArrayBase<Renderer> renderers = target.GetComponentsInChildren<Renderer>(includeInactive: false);
+			bool any = false;
+			Bounds bounds = default;
+			int index = 0;
+			while (renderers != null && index < renderers.Length)
+			{
+				Renderer renderer = renderers[index];
+				if ((object)renderer != null && !(renderer == null) && renderer.enabled)
+				{
+					if (!any)
+					{
+						bounds = renderer.bounds;
+						any = true;
+					}
+					else
+					{
+						bounds.Encapsulate(renderer.bounds);
+					}
+				}
+				index++;
+			}
+			if (any)
+			{
+				return bounds.center;
+			}
+		}
+		catch
+		{
+		}
+		return target.position;
+	}
 
-    private void Face(PlayerRig rig)
-    {
-        var head = rig.CameraTransform;
-        if (rootTransform is null || head is null)
-            return;
-        var position = targetCentre;
-        var toHead = head.position - position;
-        var distance = Mathf.Max(0.3f, toHead.magnitude);
-        // About 3 degrees across wherever it is.
-        var size = distance * 0.055f;
-        rootTransform.SetPositionAndRotation(position, Quaternion.LookRotation(-toHead.normalized, Vector3.up));
-        rootTransform.localScale = Vector3.one * (size / 100f);
-    }
+	private void Ensure()
+	{
+		if ((object)root == null || !(root != null))
+		{
+			root = new GameObject("PowerWashVR Task Marker");
+			root.layer = Props.UiLayer;
+			UnityEngine.Object.DontDestroyOnLoad(root);
+			Canvas canvas = root.AddComponent<Canvas>();
+			canvas.renderMode = RenderMode.WorldSpace;
+			canvas.sortingOrder = 20;
+			root.GetComponent<RectTransform>().sizeDelta = new Vector2(100f, 100f);
+			rootTransform = root.transform;
+			GameObject icon = new GameObject("Icon");
+			icon.layer = Props.UiLayer;
+			icon.transform.SetParent(rootTransform, worldPositionStays: false);
+			image = icon.AddComponent<Image>();
+			image.raycastTarget = false;
+			image.preserveAspect = true;
+			image.color = new Color(1f, 0.55f, 0.1f, 1f);
+			icon.GetComponent<RectTransform>().sizeDelta = new Vector2(100f, 100f);
+			try
+			{
+				Material material = new Material(Graphic.defaultGraphicMaterial);
+				material.SetInt("unity_GUIZTestMode", 8);
+				image.material = material;
+			}
+			catch
+			{
+			}
+			root.SetActive(value: false);
+		}
+	}
 
-    private void Show(bool show)
-    {
-        if (show == shown)
-            return;
-        shown = show;
-        if (root is not null && root != null)
-            root.SetActive(show);
-        if (!show)
-            targetFor = IntPtr.Zero;
-    }
+	private void Sprite()
+	{
+		try
+		{
+			Image source = widget?.m_marker?.m_markerIcon;
+			Sprite sprite = (((object)source == null || source == null) ? null : source.sprite);
+			if ((object)image != null && (object)sprite != null && !(sprite == null) && !(sprite.Pointer == spriteFor))
+			{
+				spriteFor = sprite.Pointer;
+				image.sprite = sprite;
+				image.color = ((source.color.a > 0.01f) ? new Color(source.color.r, source.color.g, source.color.b, 1f) : Color.white);
+			}
+		}
+		catch
+		{
+		}
+	}
+
+	private void Face(PlayerRig rig)
+	{
+		Transform head = rig.CameraTransform;
+		if ((object)rootTransform != null && (object)head != null)
+		{
+			Vector3 position = targetCentre;
+			Vector3 toHead = head.position - position;
+			float size = Mathf.Max(0.3f, toHead.magnitude) * 0.055f;
+			rootTransform.SetPositionAndRotation(position, Quaternion.LookRotation(-toHead.normalized, Vector3.up));
+			rootTransform.localScale = Vector3.one * (size / 100f);
+		}
+	}
+
+	private void Show(bool show)
+	{
+		if (show != shown)
+		{
+			shown = show;
+			if ((object)root != null && root != null)
+			{
+				root.SetActive(show);
+			}
+			if (!show)
+			{
+				targetFor = IntPtr.Zero;
+			}
+		}
+	}
 }

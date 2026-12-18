@@ -1,383 +1,598 @@
+using System;
 using Il2CppFuturLab;
-using Il2CppFuturLab.PW2;
 using Il2CppFuturLab.PW2.UI;
 using Il2CppFuturLab.Settings;
 using Il2CppInterop.Runtime;
+using Il2CppInterop.Runtime.InteropTypes.Arrays;
+using Il2CppSystem.Collections.Generic;
 using Il2CppTMPro;
 using MelonLoader;
 using UnityEngine;
+using UnityEngine.Localization.Components;
+using UnityEngine.Rendering;
+using UnityEngine.Rendering.Universal;
+using UnityEngine.UI;
 
 namespace PowerWashVR.Game;
 
-// Without VR (SteamVR not running, or no headset), the game's own settings
-// keep one row of the mod's: "Auto Detect SteamVR", first on the General page. It is a copy of one of the game's toggle rows with its setting
-// binding removed; the mouse or pad toggles it as usual and the value is read
-// back here twice a second.
 internal sealed class FlatSettings
 {
-    private const string Label = "Auto Detect SteamVR";
+	private sealed class FlatToggle
+	{
+		internal string Label = "";
 
-    private readonly MelonLogger.Instance log;
-    private GameObject? row;
-    private UnityEngine.UI.Toggle? toggle;
-    private TextMeshProUGUI? text;
-    private float nextCheck;
-    private bool built;
+		internal Func<Settings, bool> Get = (Settings _) => false;
 
-    internal FlatSettings(MelonLogger.Instance log)
-    {
-        this.log = log;
-    }
+		internal Action<Settings, bool> Set = (Settings _, bool _) =>
+		{
+		};
 
-    // FSR 1 for flat play: a dropdown first on the game's Video page, off
-    // by default, applied straight away (and again if the game swaps its
-    // render pipeline, which a quality change does).
-    private const string FsrLabel = "FSR 1";
-    private static readonly string[] FsrOptions = { "Off", "Ultra Quality", "Quality", "Balanced", "Performance" };
-    private GameObject? fsrRow;
-    private Il2CppTMPro.TMP_Dropdown? fsrDropdown;
-    private TextMeshProUGUI? fsrText;
-    private float nextFsrCheck;
-    private bool fsrApplied, fsrFailed;
+		internal string Note = "";
 
-    private void UpdateFsr(Settings settings, float now)
-    {
-        if (now >= nextFsrCheck)
-        {
-            nextFsrCheck = now + 2f;
-            var want = Settings.FsrScale(settings.FlatFsr);
-            var urp = UnityEngine.Rendering.GraphicsSettings.currentRenderPipeline
-                ?.TryCast<UnityEngine.Rendering.Universal.UniversalRenderPipelineAsset>();
-            var onNow = urp is not null && urp != null && urp.upscalingFilter == UnityEngine.Rendering.Universal.UpscalingFilterSelection.FSR
-                && Mathf.Abs(urp.renderScale - want) < 1e-3f;
-            if (want > 0f && !onNow)
-                RenderTweaks.ApplyFsr(want, log);
-            else if (want <= 0f && fsrApplied)
-                RenderTweaks.ApplyFsr(0f, log);
-            fsrApplied = want > 0f;
-        }
+		internal GameObject? Row;
 
-        if (fsrRow is not null && fsrRow != null)
-        {
-            if (fsrText is not null && fsrText != null && fsrText.text != FsrLabel)
-                fsrText.text = FsrLabel;
-            if (fsrDropdown is not null && fsrDropdown != null)
-            {
-                var index = fsrDropdown.value;
-                if (index != settings.FlatFsr && index >= 0 && index < FsrOptions.Length)
-                {
-                    settings.SetFlatFsr(index);
-                    log.Msg($"settings: {FsrLabel} -> {FsrOptions[index]}");
-                    nextFsrCheck = 0f;
-                }
-            }
+		internal Toggle? Toggle;
 
-            FirstIn(fsrRow);
-            return;
-        }
+		internal TextMeshProUGUI? Text;
 
-        if (fsrFailed)
-            return;
-        var anchor = Row(SettingType.RenderScale);
-        if (anchor is null || !anchor.gameObject.activeInHierarchy)
-            return;
-        BuildFsr(anchor, settings);
-    }
+		internal float LastFlip = -1f;
 
-    private void BuildFsr(SettingUIElement anchor, Settings settings)
-    {
-        SettingDropdown? template = null;
-        var all = Resources.FindObjectsOfTypeAll(Il2CppType.Of<SettingDropdown>());
-        for (var index = 0; all is not null && index < all.Length; index++)
-        {
-            var candidate = all[index]?.TryCast<SettingDropdown>();
-            if (candidate is not null && candidate != null && candidate.gameObject.scene.IsValid() && candidate.m_dropdown is { } d && d != null
-                && candidate.TryCast<SettingLanguageDropdown>() is null && !candidate.gameObject.name.StartsWith("PowerWashVR", StringComparison.Ordinal))
-            {
-                template = candidate;
-                break;
-            }
-        }
+		internal bool Alive
+		{
+			get
+			{
+				if ((object)Row != null)
+				{
+					return Row != null;
+				}
+				return false;
+			}
+		}
+	}
 
-        if (template is null)
-            return;
+	private readonly FlatToggle[] toggles = new FlatToggle[2]
+	{
+		new FlatToggle
+		{
+			Label = "VR Mod Auto-Updates",
+			Get = (Settings s) => s.AutoUpdate,
+			Set = (Settings s, bool v) =>
+			{
+				s.SetAutoUpdate(v);
+			},
+			Note = "checked at the next start"
+		},
+		new FlatToggle
+		{
+			Label = "Auto Detect SteamVR",
+			Get = (Settings s) => s.AutoDetectSteamVR,
+			Set = (Settings s, bool v) =>
+			{
+				s.SetAutoDetectSteamVR(v);
+			},
+			Note = "takes effect next start"
+		}
+	};
 
-        var holder = new GameObject("PowerWashVR Holder");
-        holder.SetActive(false);
-        try
-        {
-            var copy = UnityEngine.Object.Instantiate(template.gameObject, holder.transform, false);
-            copy.name = $"PowerWashVR {FsrLabel}";
-            var element = copy.GetComponent<SettingUIElement>();
-            fsrText = element?.m_option?.GetComponent<TextMeshProUGUI>();
-            fsrDropdown = element?.TryCast<SettingDropdown>()?.m_dropdown;
-            var bound = copy.GetComponentsInChildren<SettingUIElement>(true);
-            for (var index = 0; bound is not null && index < bound.Length; index++)
-                UnityEngine.Object.DestroyImmediate(bound[index]);
-            var localizers = copy.GetComponentsInChildren<UnityEngine.Localization.Components.LocalizeStringEvent>(true);
-            for (var index = 0; localizers is not null && index < localizers.Length; index++)
-                UnityEngine.Object.DestroyImmediate(localizers[index]);
+	private readonly MelonLogger.Instance log;
 
-            copy.transform.SetParent(anchor.transform.parent, false);
-            copy.SetActive(true);
-            if (fsrText is not null && fsrText != null)
-                fsrText.text = FsrLabel;
-            if (fsrDropdown is not null && fsrDropdown != null)
-            {
-                fsrDropdown.ClearOptions();
-                var options = new Il2CppSystem.Collections.Generic.List<string>();
-                foreach (var option in FsrOptions)
-                    options.Add(option);
-                fsrDropdown.AddOptions(options);
-                fsrDropdown.interactable = true;
-                fsrDropdown.SetValueWithoutNotify(settings.FlatFsr);
-            }
+	private float nextCheck;
 
-            fsrRow = copy;
-            FirstIn(copy);
-            log.Msg($"settings: \"{FsrLabel}\" added to the game's Video settings (copied from \"{template.name}\")");
-        }
-        catch (Exception exception)
-        {
-            fsrFailed = true;
-            log.Msg($"settings: {FsrLabel} row not added ({exception.GetType().Name}: {exception.Message})");
-        }
-        finally
-        {
-            UnityEngine.Object.Destroy(holder);
-        }
-    }
+	private bool built;
 
-    // First among the setting rows of its list.
-    private static void FirstIn(GameObject node)
-    {
-        var parent = node.transform.parent;
-        if (parent is null)
-            return;
-        for (var index = 0; index < parent.childCount; index++)
-        {
-            var child = parent.GetChild(index);
-            if (child is null || child == null || child.Pointer == node.transform.Pointer)
-                continue;
-            if (child.GetComponent<SettingUIElement>() is not null)
-            {
-                if (node.transform.GetSiblingIndex() > index)
-                    node.transform.SetSiblingIndex(index);
-                return;
-            }
-        }
-    }
+	private const string FsrLabel = "FSR 1";
 
-    internal void Update(Settings settings)
-    {
-        // Clicks: the copied row lost the game's click handling with its
-        // setting binding, so a click on the row (anywhere on it) flips the
-        // value here.
-        if (row is not null && row != null && row.activeInHierarchy)
-        {
-            try
-            {
-                if (UnityEngine.Input.GetMouseButtonDown(0) && Over(UnityEngine.Input.mousePosition))
-                    Flip(settings);
-            }
-            catch
-            {
-                // No legacy mouse input: the toggle's own click is read below.
-            }
-        }
+	private static readonly string[] FsrOptions = new string[5] { "Off", "Ultra Quality", "Quality", "Balanced", "Performance" };
 
-        var now = Time.unscaledTime;
-        if (now < nextCheck)
-            return;
-        nextCheck = now + 0.5f;
-        try
-        {
-            UpdateFsr(settings, now);
-        }
-        catch (Exception exception)
-        {
-            if (!fsrFailed)
-            {
-                fsrFailed = true;
-                log.Msg($"settings: {FsrLabel} failed ({exception.GetType().Name}: {exception.Message})");
-            }
-        }
+	private GameObject? fsrRow;
 
-        try
-        {
-            if (row is not null && row != null)
-            {
-                if (text is not null && text != null && text.text != Label)
-                    text.text = Label;
-                if (toggle is not null && toggle != null && Time.unscaledTime - lastFlip < 0.6f)
-                {
-                    // Just flipped by a click here: the toggle shows that.
-                    if (toggle.isOn != settings.AutoDetectSteamVR)
-                        toggle.SetIsOnWithoutNotify(settings.AutoDetectSteamVR);
-                }
-                else if (toggle is not null && toggle != null && toggle.isOn != settings.AutoDetectSteamVR)
-                {
-                    // Toggled by the toggle's own click (pad or mouse).
-                    settings.SetAutoDetectSteamVR(toggle.isOn);
-                    log.Msg($"settings: {Label} -> {(toggle.isOn ? "On" : "Off")} (takes effect next start)");
-                }
+	private TMP_Dropdown? fsrDropdown;
 
-                First();
-                return;
-            }
+	private TextMeshProUGUI? fsrText;
 
-            // Only while the General page (one of its rows) is on screen.
-            var anchor = GeneralRow();
+	private float nextFsrCheck;
 
-            if (anchor is null)
-                return;
-            Build(anchor, settings);
-        }
-        catch (Exception exception)
-        {
-            if (!built)
-            {
-                built = true;
-                log.Msg($"settings: {Label} row not added ({exception.GetType().Name}: {exception.Message})");
-            }
-        }
-    }
+	private bool fsrApplied;
 
-    private float lastFlip = -1f;
+	private bool fsrFailed;
 
-    private void Flip(Settings settings)
-    {
-        // One click may also reach the toggle itself: one flip per click.
-        if (Time.unscaledTime - lastFlip < 0.2f)
-            return;
-        lastFlip = Time.unscaledTime;
-        var value = !settings.AutoDetectSteamVR;
-        settings.SetAutoDetectSteamVR(value);
-        if (toggle is not null && toggle != null)
-            toggle.SetIsOnWithoutNotify(value);
-        log.Msg($"settings: {Label} -> {(value ? "On" : "Off")} (takes effect next start)");
-    }
+	private const string SplitLabel = "Splitscreen Orientation";
 
-    private bool Over(Vector3 screen)
-    {
-        var rect = row!.transform.TryCast<RectTransform>();
-        if (rect is null)
-            return false;
-        var canvas = row.GetComponentInParent<Canvas>();
-        var root = canvas is not null && canvas != null ? canvas.rootCanvas : null;
-        var camera = root is not null && root.renderMode != RenderMode.ScreenSpaceOverlay ? root.worldCamera : null;
-        return RectTransformUtility.RectangleContainsScreenPoint(rect, new Vector2(screen.x, screen.y), camera);
-    }
+	private static readonly string[] SplitOptions = new string[2] { "Vertical", "Horizontal" };
 
-    // First on the General page: before every other setting row there.
-    private void First()
-    {
-        var parent = row!.transform.parent;
-        if (parent is null)
-            return;
-        var first = -1;
-        for (var index = 0; index < parent.childCount; index++)
-        {
-            var child = parent.GetChild(index);
-            if (child is null || child == null || child.Pointer == row.transform.Pointer)
-                continue;
-            if (child.GetComponent<SettingUIElement>() is not null)
-            {
-                first = index;
-                break;
-            }
-        }
+	private GameObject? splitRow;
 
-        if (first >= 0 && row.transform.GetSiblingIndex() > first)
-            row.transform.SetSiblingIndex(first);
-    }
+	private TMP_Dropdown? splitDropdown;
 
-    private void Build(SettingUIElement anchor, Settings settings)
-    {
-        SettingToggle? template = null;
-        var all = Resources.FindObjectsOfTypeAll(Il2CppType.Of<SettingToggle>());
-        for (var index = 0; all is not null && index < all.Length; index++)
-        {
-            var candidate = all[index]?.TryCast<SettingToggle>();
-            if (candidate is not null && candidate != null && candidate.gameObject.scene.IsValid()
-                && candidate.m_toggle is { } t && t != null && !candidate.gameObject.name.StartsWith("PowerWashVR", StringComparison.Ordinal))
-            {
-                template = candidate;
-                break;
-            }
-        }
+	private TextMeshProUGUI? splitText;
 
-        if (template is null)
-            return;
+	private bool splitFailed;
 
-        var holder = new GameObject("PowerWashVR Holder");
-        holder.SetActive(false);
-        try
-        {
-            var copy = UnityEngine.Object.Instantiate(template.gameObject, holder.transform, false);
-            copy.name = $"PowerWashVR {Label}";
-            var element = copy.GetComponent<SettingUIElement>();
-            text = element?.m_option?.GetComponent<TextMeshProUGUI>();
-            toggle = element?.TryCast<SettingToggle>()?.m_toggle;
-            var bound = copy.GetComponentsInChildren<SettingUIElement>(true);
-            for (var index = 0; bound is not null && index < bound.Length; index++)
-                UnityEngine.Object.DestroyImmediate(bound[index]);
-            var localizers = copy.GetComponentsInChildren<UnityEngine.Localization.Components.LocalizeStringEvent>(true);
-            for (var index = 0; localizers is not null && index < localizers.Length; index++)
-                UnityEngine.Object.DestroyImmediate(localizers[index]);
+	private static readonly SettingType[] GeneralRows = new SettingType[6]
+	{
+		SettingType.Language,
+		SettingType.HudPrompts,
+		SettingType.ReticleVisibility,
+		SettingType.TaskMarkers,
+		SettingType.AutoSave,
+		SettingType.Crossplay
+	};
 
-            copy.transform.SetParent(anchor.transform.parent, false);
-            copy.transform.SetSiblingIndex(anchor.transform.GetSiblingIndex() + 1);
-            copy.SetActive(true);
-            if (text is not null && text != null)
-                text.text = Label;
-            if (toggle is not null && toggle != null)
-            {
-                toggle.interactable = true;
-                toggle.SetIsOnWithoutNotify(settings.AutoDetectSteamVR);
-            }
+	internal FlatSettings(MelonLogger.Instance log)
+	{
+		this.log = log;
+	}
 
-            row = copy;
-            built = true;
-            First();
-            log.Msg($"settings: \"{Label}\" added to the game's General settings (copied from \"{template.name}\")");
-        }
-        finally
-        {
-            UnityEngine.Object.Destroy(holder);
-        }
-    }
+	private void UpdateFsr(Settings settings, float now)
+	{
+		if (now >= nextFsrCheck)
+		{
+			nextFsrCheck = now + 2f;
+			float want = Settings.FsrScale(settings.FlatFsr);
+			UniversalRenderPipelineAsset urp = GraphicsSettings.currentRenderPipeline?.TryCast<UniversalRenderPipelineAsset>();
+			bool onNow = (object)urp != null && urp != null && urp.upscalingFilter == UpscalingFilterSelection.FSR && Mathf.Abs(urp.renderScale - want) < 0.001f;
+			if (want > 0f && !onNow)
+			{
+				RenderTweaks.ApplyFsr(want, log);
+			}
+			else if (want <= 0f && fsrApplied)
+			{
+				RenderTweaks.ApplyFsr(0f, log);
+			}
+			fsrApplied = want > 0f;
+		}
+		if ((object)fsrRow != null && fsrRow != null)
+		{
+			if ((object)fsrText != null && fsrText != null && fsrText.text != "FSR 1")
+			{
+				fsrText.text = "FSR 1";
+			}
+			if ((object)fsrDropdown != null && fsrDropdown != null)
+			{
+				int index = fsrDropdown.value;
+				if (index != settings.FlatFsr && index >= 0 && index < FsrOptions.Length)
+				{
+					settings.SetFlatFsr(index);
+					log.Msg("settings: FSR 1 -> " + FsrOptions[index]);
+					nextFsrCheck = 0f;
+				}
+			}
+			FirstIn(fsrRow);
+		}
+		else
+		{
+			if (fsrFailed)
+			{
+				return;
+			}
+			SettingUIElement anchor = Row(SettingType.RenderScale);
+			if ((object)anchor != null && anchor.gameObject.activeInHierarchy)
+			{
+				if ((!BuildDropdown(anchor, "FSR 1", FsrOptions, settings.FlatFsr, "Video", out fsrRow, out fsrDropdown, out fsrText)) ?? false)
+				{
+					fsrFailed = true;
+				}
+				else if ((object)fsrRow != null)
+				{
+					FirstIn(fsrRow);
+				}
+			}
+		}
+	}
 
-    private static readonly SettingType[] GeneralRows =
-    {
-        SettingType.Language, SettingType.HudPrompts, SettingType.ReticleVisibility,
-        SettingType.TaskMarkers, SettingType.AutoSave, SettingType.Crossplay,
-    };
+	private void UpdateSplit(Settings settings, SettingUIElement? anchor)
+	{
+		if ((object)splitRow != null && splitRow != null)
+		{
+			if ((object)splitText != null && splitText != null && splitText.text != "Splitscreen Orientation")
+			{
+				splitText.text = "Splitscreen Orientation";
+			}
+			if ((object)splitDropdown != null && splitDropdown != null)
+			{
+				int index = splitDropdown.value;
+				if (index != settings.Splitscreen && index >= 0 && index < SplitOptions.Length)
+				{
+					settings.SetSplitscreen(index);
+					log.Msg("settings: Splitscreen Orientation -> " + SplitOptions[index]);
+					Splitscreen.Changed();
+				}
+			}
+		}
+		else if (!splitFailed && (object)anchor != null && ((!BuildDropdown(anchor, "Splitscreen Orientation", SplitOptions, settings.Splitscreen, "General", out splitRow, out splitDropdown, out splitText)) ?? false))
+		{
+			splitFailed = true;
+		}
+	}
 
-    // One look over the rows on screen for any of the General page's.
-    private static SettingUIElement? GeneralRow()
-    {
-        var rows = UnityEngine.Object.FindObjectsOfType(Il2CppType.Of<SettingUIElement>());
-        for (var index = 0; rows is not null && index < rows.Length; index++)
-        {
-            var row = rows[index]?.TryCast<SettingUIElement>();
-            if (row is not null && row != null && Array.IndexOf(GeneralRows, row.m_type) >= 0 && row.gameObject.activeInHierarchy)
-                return row;
-        }
+	private bool? BuildDropdown(SettingUIElement anchor, string label, string[] options, int value, string page, out GameObject? row, out TMP_Dropdown? dropdown, out TextMeshProUGUI? text)
+	{
+		row = null;
+		dropdown = null;
+		text = null;
+		SettingDropdown template = null;
+		Il2CppReferenceArray<UnityEngine.Object> all = Resources.FindObjectsOfTypeAll(Il2CppType.Of<SettingDropdown>());
+		int index = 0;
+		while (all != null && index < all.Length)
+		{
+			SettingDropdown candidate = all[index]?.TryCast<SettingDropdown>();
+			if ((object)candidate != null && candidate != null && candidate.gameObject.scene.IsValid())
+			{
+				FuturDropdown d = candidate.m_dropdown;
+				if ((object)d != null && d != null && (object)candidate.TryCast<SettingLanguageDropdown>() == null && !candidate.gameObject.name.StartsWith("PowerWashVR", StringComparison.Ordinal))
+				{
+					template = candidate;
+					break;
+				}
+			}
+			index++;
+		}
+		if ((object)template == null)
+		{
+			return null;
+		}
+		GameObject holder = new GameObject("PowerWashVR Holder");
+		holder.SetActive(value: false);
+		try
+		{
+			GameObject copy = UnityEngine.Object.Instantiate(template.gameObject, holder.transform, worldPositionStays: false);
+			copy.name = "PowerWashVR " + label;
+			SettingUIElement element = copy.GetComponent<SettingUIElement>();
+			text = element?.m_option?.GetComponent<TextMeshProUGUI>();
+			dropdown = element?.TryCast<SettingDropdown>()?.m_dropdown;
+			Il2CppArrayBase<SettingUIElement> bound = copy.GetComponentsInChildren<SettingUIElement>(includeInactive: true);
+			int index2 = 0;
+			while (bound != null && index2 < bound.Length)
+			{
+				UnityEngine.Object.DestroyImmediate(bound[index2]);
+				index2++;
+			}
+			Il2CppArrayBase<LocalizeStringEvent> localizers = copy.GetComponentsInChildren<LocalizeStringEvent>(includeInactive: true);
+			int index3 = 0;
+			while (localizers != null && index3 < localizers.Length)
+			{
+				UnityEngine.Object.DestroyImmediate(localizers[index3]);
+				index3++;
+			}
+			copy.transform.SetParent(anchor.transform.parent, worldPositionStays: false);
+			copy.SetActive(value: true);
+			if ((object)text != null && text != null)
+			{
+				text.text = label;
+			}
+			if ((object)dropdown != null && dropdown != null)
+			{
+				dropdown.ClearOptions();
+				List<string> list = new List<string>();
+				foreach (string option in options)
+				{
+					list.Add(option);
+				}
+				dropdown.AddOptions(list);
+				dropdown.interactable = true;
+				dropdown.SetValueWithoutNotify(value);
+			}
+			row = copy;
+			log.Msg($"settings: \"{label}\" added to the game's {page} settings (copied from \"{template.name}\")");
+			return true;
+		}
+		catch (Exception ex)
+		{
+			log.Msg($"settings: {label} row not added ({ex.GetType().Name}: {ex.Message})");
+			return false;
+		}
+		finally
+		{
+			UnityEngine.Object.Destroy(holder);
+		}
+	}
 
-        return null;
-    }
+	private static void FirstIn(GameObject node)
+	{
+		Transform parent = node.transform.parent;
+		if ((object)parent == null)
+		{
+			return;
+		}
+		for (int index = 0; index < parent.childCount; index++)
+		{
+			Transform child = parent.GetChild(index);
+			if ((object)child != null && !(child == null) && !(child.Pointer == node.transform.Pointer) && (object)child.GetComponent<SettingUIElement>() != null)
+			{
+				if (node.transform.GetSiblingIndex() > index)
+				{
+					node.transform.SetSiblingIndex(index);
+				}
+				break;
+			}
+		}
+	}
 
-    private static SettingUIElement? Row(SettingType type)
-    {
-        var rows = UnityEngine.Object.FindObjectsOfType(Il2CppType.Of<SettingUIElement>());
-        for (var index = 0; rows is not null && index < rows.Length; index++)
-        {
-            var row = rows[index]?.TryCast<SettingUIElement>();
-            if (row is not null && row != null && row.m_type == type)
-                return row;
-        }
+	internal void Update(Settings settings)
+	{
+		FlatToggle[] array = toggles;
+		foreach (FlatToggle flat in array)
+		{
+			if (!flat.Alive || !flat.Row.activeInHierarchy)
+			{
+				continue;
+			}
+			try
+			{
+				if (UnityEngine.Input.GetMouseButtonDown(0) && Over(flat.Row, UnityEngine.Input.mousePosition))
+				{
+					Flip(flat, settings);
+				}
+			}
+			catch
+			{
+			}
+		}
+		float now = Time.unscaledTime;
+		if (now < nextCheck)
+		{
+			return;
+		}
+		nextCheck = now + 0.5f;
+		try
+		{
+			UpdateFsr(settings, now);
+		}
+		catch (Exception ex)
+		{
+			if (!fsrFailed)
+			{
+				fsrFailed = true;
+				log.Msg($"settings: {"FSR 1"} failed ({ex.GetType().Name}: {ex.Message})");
+			}
+		}
+		try
+		{
+			SettingUIElement anchor = null;
+			bool looked = false;
+			for (int index = 0; index < toggles.Length; index++)
+			{
+				FlatToggle flat2 = toggles[index];
+				if (flat2.Alive)
+				{
+					Sync(flat2, settings);
+					continue;
+				}
+				if (!looked)
+				{
+					looked = true;
+					anchor = GeneralRow();
+				}
+				if ((object)anchor != null)
+				{
+					Build(flat2, anchor, settings);
+				}
+			}
+			if (((object)splitRow == null || splitRow == null) && (object)anchor == null)
+			{
+				anchor = (looked ? null : GeneralRow());
+			}
+			UpdateSplit(settings, anchor);
+			Order();
+		}
+		catch (Exception ex2)
+		{
+			if (!built)
+			{
+				built = true;
+				log.Msg($"settings: General page rows not added ({ex2.GetType().Name}: {ex2.Message})");
+			}
+		}
+	}
 
-        return null;
-    }
+	private void Sync(FlatToggle flat, Settings settings)
+	{
+		if ((object)flat.Text != null && flat.Text != null && flat.Text.text != flat.Label)
+		{
+			flat.Text.text = flat.Label;
+		}
+		Toggle toggle = flat.Toggle;
+		if ((object)toggle == null || toggle == null)
+		{
+			return;
+		}
+		bool value = flat.Get(settings);
+		if (Time.unscaledTime - flat.LastFlip < 0.6f)
+		{
+			if (toggle.isOn != value)
+			{
+				toggle.SetIsOnWithoutNotify(value);
+			}
+		}
+		else if (toggle.isOn != value)
+		{
+			flat.Set(settings, toggle.isOn);
+			log.Msg($"settings: {flat.Label} -> {(toggle.isOn ? "On" : "Off")} ({flat.Note})");
+		}
+	}
+
+	private void Flip(FlatToggle flat, Settings settings)
+	{
+		if (!(Time.unscaledTime - flat.LastFlip < 0.2f))
+		{
+			flat.LastFlip = Time.unscaledTime;
+			bool value = !flat.Get(settings);
+			flat.Set(settings, value);
+			if ((object)flat.Toggle != null && flat.Toggle != null)
+			{
+				flat.Toggle.SetIsOnWithoutNotify(value);
+			}
+			log.Msg($"settings: {flat.Label} -> {(value ? "On" : "Off")} ({flat.Note})");
+		}
+	}
+
+	private static bool Over(GameObject row, Vector3 screen)
+	{
+		RectTransform rect = row.transform.TryCast<RectTransform>();
+		if ((object)rect == null)
+		{
+			return false;
+		}
+		Canvas canvas = row.GetComponentInParent<Canvas>();
+		Canvas root = (((object)canvas != null && canvas != null) ? canvas.rootCanvas : null);
+		Camera camera = (((object)root != null && root.renderMode != RenderMode.ScreenSpaceOverlay) ? root.worldCamera : null);
+		return RectTransformUtility.RectangleContainsScreenPoint(rect, new Vector2(screen.x, screen.y), camera);
+	}
+
+	private void Order()
+	{
+		Transform parent = null;
+		FlatToggle[] array = toggles;
+		foreach (FlatToggle flat in array)
+		{
+			if (flat.Alive)
+			{
+				parent = flat.Row.transform.parent;
+				break;
+			}
+		}
+		if ((object)parent == null)
+		{
+			return;
+		}
+		int first = -1;
+		for (int index = 0; index < parent.childCount; index++)
+		{
+			Transform child = parent.GetChild(index);
+			if ((object)child != null && !(child == null) && !child.name.StartsWith("PowerWashVR", StringComparison.Ordinal) && (object)child.GetComponent<SettingUIElement>() != null)
+			{
+				first = index;
+				break;
+			}
+		}
+		if (first < 0)
+		{
+			return;
+		}
+		int wanted = 0;
+		for (int j = 0; j < parent.childCount; j++)
+		{
+			Transform child2 = parent.GetChild(j);
+			if ((object)child2 != null && !(child2 == null) && ((object)child2.GetComponent<SettingUIElement>() != null || child2.name.StartsWith("PowerWashVR", StringComparison.Ordinal)))
+			{
+				wanted = j;
+				break;
+			}
+		}
+		array = toggles;
+		foreach (FlatToggle flat2 in array)
+		{
+			if (flat2.Alive && !(flat2.Row.transform.parent.Pointer != parent.Pointer))
+			{
+				if (flat2.Row.transform.GetSiblingIndex() != wanted)
+				{
+					flat2.Row.transform.SetSiblingIndex(wanted);
+				}
+				wanted++;
+			}
+		}
+		if ((object)splitRow != null && splitRow != null && splitRow.transform.parent.Pointer == parent.Pointer && splitRow.transform.GetSiblingIndex() != wanted)
+		{
+			splitRow.transform.SetSiblingIndex(wanted);
+		}
+	}
+
+	private void Build(FlatToggle flat, SettingUIElement anchor, Settings settings)
+	{
+		SettingToggle template = null;
+		Il2CppReferenceArray<UnityEngine.Object> all = Resources.FindObjectsOfTypeAll(Il2CppType.Of<SettingToggle>());
+		int index = 0;
+		while (all != null && index < all.Length)
+		{
+			SettingToggle candidate = all[index]?.TryCast<SettingToggle>();
+			if ((object)candidate != null && candidate != null && candidate.gameObject.scene.IsValid())
+			{
+				Toggle t = candidate.m_toggle;
+				if ((object)t != null && t != null && !candidate.gameObject.name.StartsWith("PowerWashVR", StringComparison.Ordinal))
+				{
+					template = candidate;
+					break;
+				}
+			}
+			index++;
+		}
+		if ((object)template == null)
+		{
+			return;
+		}
+		GameObject holder = new GameObject("PowerWashVR Holder");
+		holder.SetActive(value: false);
+		try
+		{
+			GameObject copy = UnityEngine.Object.Instantiate(template.gameObject, holder.transform, worldPositionStays: false);
+			copy.name = "PowerWashVR " + flat.Label;
+			SettingUIElement element = copy.GetComponent<SettingUIElement>();
+			flat.Text = element?.m_option?.GetComponent<TextMeshProUGUI>();
+			flat.Toggle = element?.TryCast<SettingToggle>()?.m_toggle;
+			Il2CppArrayBase<SettingUIElement> bound = copy.GetComponentsInChildren<SettingUIElement>(includeInactive: true);
+			int index2 = 0;
+			while (bound != null && index2 < bound.Length)
+			{
+				UnityEngine.Object.DestroyImmediate(bound[index2]);
+				index2++;
+			}
+			Il2CppArrayBase<LocalizeStringEvent> localizers = copy.GetComponentsInChildren<LocalizeStringEvent>(includeInactive: true);
+			int index3 = 0;
+			while (localizers != null && index3 < localizers.Length)
+			{
+				UnityEngine.Object.DestroyImmediate(localizers[index3]);
+				index3++;
+			}
+			copy.transform.SetParent(anchor.transform.parent, worldPositionStays: false);
+			copy.SetActive(value: true);
+			if ((object)flat.Text != null && flat.Text != null)
+			{
+				flat.Text.text = flat.Label;
+			}
+			if ((object)flat.Toggle != null && flat.Toggle != null)
+			{
+				flat.Toggle.interactable = true;
+				flat.Toggle.SetIsOnWithoutNotify(flat.Get(settings));
+			}
+			flat.Row = copy;
+			built = true;
+			log.Msg($"settings: \"{flat.Label}\" added to the game's General settings (copied from \"{template.name}\")");
+		}
+		finally
+		{
+			UnityEngine.Object.Destroy(holder);
+		}
+	}
+
+	private static SettingUIElement? GeneralRow()
+	{
+		Il2CppReferenceArray<UnityEngine.Object> rows = UnityEngine.Object.FindObjectsOfType(Il2CppType.Of<SettingUIElement>());
+		int index = 0;
+		while (rows != null && index < rows.Length)
+		{
+			SettingUIElement row = rows[index]?.TryCast<SettingUIElement>();
+			if ((object)row != null && row != null && Array.IndexOf(GeneralRows, row.m_type) >= 0 && row.gameObject.activeInHierarchy)
+			{
+				return row;
+			}
+			index++;
+		}
+		return null;
+	}
+
+	private static SettingUIElement? Row(SettingType type)
+	{
+		Il2CppReferenceArray<UnityEngine.Object> rows = UnityEngine.Object.FindObjectsOfType(Il2CppType.Of<SettingUIElement>());
+		int index = 0;
+		while (rows != null && index < rows.Length)
+		{
+			SettingUIElement row = rows[index]?.TryCast<SettingUIElement>();
+			if ((object)row != null && row != null && row.m_type == type)
+			{
+				return row;
+			}
+			index++;
+		}
+		return null;
+	}
 }
