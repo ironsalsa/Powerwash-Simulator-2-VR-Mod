@@ -1,0 +1,59 @@
+name: Decompile release
+
+# The mod's published source can lag behind its released DLL. This decompiles
+# the DLL of an upstream release with ILSpy and attaches the C# project to the
+# run as an artifact, so a fix can be tried against the released version.
+#   gh workflow run decompile.yml -f tag=2.1
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Upstream release tag
+        required: true
+        default: '2.1'
+
+permissions:
+  contents: read
+
+jobs:
+  decompile:
+    runs-on: windows-latest
+    steps:
+      - name: Check out the reference assemblies
+        uses: actions/checkout@v4
+        with:
+          ref: build-refs
+          path: refs
+
+      - name: Set up .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+
+      - name: Decompile
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -e
+          gh release download "$TAG" -R Minibattle/Powerwash-Simulator-2-VR-Mod -p "Update.Files.zip" -D dl
+          unzip -q dl/Update.Files.zip -d dl/x
+          find dl/x -type f
+          dll=$(find dl/x -name PowerWashVR.dll | head -1)
+          sha256sum "$dll"
+          dotnet tool install -g ilspycmd
+          export PATH="$PATH:$USERPROFILE/.dotnet/tools"
+          ilspycmd --version
+          ilspycmd --help
+          ilspycmd "$dll" -p -o out --nested-directories -lv CSharp11_0 \
+            -r refs/MelonLoader/net6 -r refs/MelonLoader/Il2CppAssemblies
+          find out -type f | wc -l
+
+      - name: Upload the decompiled project
+        uses: actions/upload-artifact@v4
+        with:
+          name: decompiled-${{ inputs.tag }}
+          path: out
+          if-no-files-found: error
