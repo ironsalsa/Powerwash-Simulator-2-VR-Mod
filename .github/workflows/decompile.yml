@@ -47,7 +47,7 @@ jobs:
           cp "$dll" dl/PowerWashVR.dll; dll=dl/PowerWashVR.dll; ilspycmd() { cmd //c "tools\\ilspycmd.cmd" "$@"; }
           ilspycmd --version
           ilspycmd --help
-          ilspycmd "$dll" -p -o out --nested-directories -lv CSharp11_0 \
+          ilspycmd "$dll" -usepdb -p -o out --nested-directories -lv CSharp11_0 \
             -r refs/MelonLoader/net6 -r refs/MelonLoader/Il2CppAssemblies
           find out -type f | wc -l
 
