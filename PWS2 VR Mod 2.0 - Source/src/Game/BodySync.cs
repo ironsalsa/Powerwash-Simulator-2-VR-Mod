@@ -310,7 +310,7 @@ internal sealed class BodySync
 
 	private bool firstSendLogged;
 
-	private readonly HashSet<ulong> announced = new HashSet<ulong>();
+	private readonly System.Collections.Generic.HashSet<ulong> announced = new System.Collections.Generic.HashSet<ulong>();
 
 	private readonly System.Collections.Generic.List<(string Name, Quaternion Local)> fingerBuffer = new System.Collections.Generic.List<(string, Quaternion)>();
 

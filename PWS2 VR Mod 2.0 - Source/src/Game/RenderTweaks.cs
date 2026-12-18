@@ -31,7 +31,7 @@ internal sealed class RenderTweaks
 
 	private int lastTerrains = -1;
 
-	private readonly HashSet<IntPtr> fixedTerrains = new HashSet<IntPtr>();
+	private readonly System.Collections.Generic.HashSet<IntPtr> fixedTerrains = new System.Collections.Generic.HashSet<IntPtr>();
 
 	private static readonly string[] OneEyeFeatures = new string[4] { "Buto", "LightScattering", "SceneOverlay", "ModulatedOutline" };
 
@@ -41,7 +41,7 @@ internal sealed class RenderTweaks
 
 	private int lastGrass = -1;
 
-	private readonly HashSet<IntPtr> overridesLogged = new HashSet<IntPtr>();
+	private readonly System.Collections.Generic.HashSet<IntPtr> overridesLogged = new System.Collections.Generic.HashSet<IntPtr>();
 
 	internal RenderTweaks(MelonLogger.Instance log)
 	{
@@ -74,7 +74,7 @@ internal sealed class RenderTweaks
 				QualitySettings.renderPipeline,
 				GraphicsSettings.currentRenderPipeline
 			};
-			HashSet<IntPtr> seen = new HashSet<IntPtr>();
+			System.Collections.Generic.HashSet<IntPtr> seen = new System.Collections.Generic.HashSet<IntPtr>();
 			foreach (RenderPipelineAsset item in list)
 			{
 				UniversalRenderPipelineAsset urp = item?.TryCast<UniversalRenderPipelineAsset>();
@@ -112,7 +112,7 @@ internal sealed class RenderTweaks
 				QualitySettings.renderPipeline,
 				GraphicsSettings.currentRenderPipeline
 			};
-			HashSet<IntPtr> seen = new HashSet<IntPtr>();
+			System.Collections.Generic.HashSet<IntPtr> seen = new System.Collections.Generic.HashSet<IntPtr>();
 			foreach (RenderPipelineAsset item in list)
 			{
 				UniversalRenderPipelineAsset urp = item?.TryCast<UniversalRenderPipelineAsset>();

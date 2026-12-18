@@ -37,7 +37,7 @@ internal sealed class SmoothCamera
 
 	private float nextSprayLook;
 
-	private readonly HashSet<IntPtr> sprayMaterialsSeen = new HashSet<IntPtr>();
+	private readonly System.Collections.Generic.HashSet<IntPtr> sprayMaterialsSeen = new System.Collections.Generic.HashSet<IntPtr>();
 
 	internal RenderTexture? Output
 	{

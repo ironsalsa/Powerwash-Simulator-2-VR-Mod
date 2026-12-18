@@ -87,7 +87,7 @@ internal sealed class WasherFixes
 
 	private float nextOtherCameraFix;
 
-	private readonly HashSet<IntPtr> keywordsDone = new HashSet<IntPtr>();
+	private readonly System.Collections.Generic.HashSet<IntPtr> keywordsDone = new System.Collections.Generic.HashSet<IntPtr>();
 
 	internal static int ToggleProperty;
 
@@ -341,7 +341,7 @@ internal sealed class WasherFixes
 		}
 		Il2CppArrayBase<Renderer> renderers = assembly.GetComponentsInChildren<Renderer>(includeInactive: true);
 		int changed = 0;
-		HashSet<string> keywords = (keywordsLogged ? null : new HashSet<string>());
+		System.Collections.Generic.HashSet<string> keywords = (keywordsLogged ? null : new System.Collections.Generic.HashSet<string>());
 		int index = 0;
 		while (renderers != null && index < renderers.Length)
 		{
@@ -677,7 +677,7 @@ internal sealed class WasherFixes
 		}
 	}
 
-	private static void Collect(Transform root, System.Collections.Generic.List<Renderer> into, HashSet<int>? exclude)
+	private static void Collect(Transform root, System.Collections.Generic.List<Renderer> into, System.Collections.Generic.HashSet<int>? exclude)
 	{
 		Il2CppArrayBase<Renderer> all = root.GetComponentsInChildren<Renderer>(includeInactive: true);
 		if (all == null)
@@ -701,7 +701,7 @@ internal sealed class WasherFixes
 		{
 			return;
 		}
-		HashSet<int> gun = new HashSet<int>();
+		System.Collections.Generic.HashSet<int> gun = new System.Collections.Generic.HashSet<int>();
 		Add(gun, assembler.m_pressureGunRenderer);
 		Add(gun, assembler.m_extensionRenderer);
 		Il2CppSystem.Collections.Generic.List<MeshRenderer> nozzles = assembler.m_nozzleRenderers;
@@ -727,7 +727,7 @@ internal sealed class WasherFixes
 		}
 	}
 
-	private static void Add(HashSet<int> set, Renderer? renderer)
+	private static void Add(System.Collections.Generic.HashSet<int> set, Renderer? renderer)
 	{
 		if ((object)renderer != null && renderer != null)
 		{

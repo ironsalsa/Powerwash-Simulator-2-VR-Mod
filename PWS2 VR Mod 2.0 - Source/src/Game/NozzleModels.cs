@@ -35,7 +35,7 @@ internal sealed class NozzleModels
 
 	private readonly Queue<BaseEquipmentData> preload = new Queue<BaseEquipmentData>();
 
-	private readonly HashSet<int> queued = new HashSet<int>();
+	private readonly System.Collections.Generic.HashSet<int> queued = new System.Collections.Generic.HashSet<int>();
 
 	private readonly Dictionary<IntPtr, Material> plain = new Dictionary<IntPtr, Material>();
 

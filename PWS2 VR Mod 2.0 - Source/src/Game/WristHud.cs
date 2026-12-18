@@ -81,7 +81,7 @@ internal sealed class WristHud
 
 	private bool visible;
 
-	private readonly HashSet<System.IntPtr> onTop = new HashSet<System.IntPtr>();
+	private readonly System.Collections.Generic.HashSet<System.IntPtr> onTop = new System.Collections.Generic.HashSet<System.IntPtr>();
 
 	private readonly System.Collections.Generic.Dictionary<System.IntPtr, Material> overMaterials = new System.Collections.Generic.Dictionary<System.IntPtr, Material>();
 

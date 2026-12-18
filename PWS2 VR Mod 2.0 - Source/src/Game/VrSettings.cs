@@ -99,15 +99,15 @@ internal sealed class VrSettings
 
 	private readonly string markerPath = Path.Combine(Folder, "vr-settings-in-use.marker");
 
-	private readonly HashSet<SettingType> videoTypes = new HashSet<SettingType>();
+	private readonly System.Collections.Generic.HashSet<SettingType> videoTypes = new System.Collections.Generic.HashSet<SettingType>();
 
-	private readonly HashSet<SettingType> gameplayTypes = new HashSet<SettingType>();
+	private readonly System.Collections.Generic.HashSet<SettingType> gameplayTypes = new System.Collections.Generic.HashSet<SettingType>();
 
 	private SettingsManager? manager;
 
 	private SettingsSaveManager? saver;
 
-	private readonly HashSet<SettingType> owned = new HashSet<SettingType>();
+	private readonly System.Collections.Generic.HashSet<SettingType> owned = new System.Collections.Generic.HashSet<SettingType>();
 
 	private readonly System.Collections.Generic.Dictionary<SettingType, Il2CppSystem.Object?> flat = new System.Collections.Generic.Dictionary<SettingType, Il2CppSystem.Object>();
 
@@ -151,7 +151,7 @@ internal sealed class VrSettings
 
 	private static readonly System.Collections.Generic.Dictionary<SettingType, Il2CppSystem.Object> keys = new System.Collections.Generic.Dictionary<SettingType, Il2CppSystem.Object>();
 
-	private static readonly HashSet<System.IntPtr> goodClasses = new HashSet<System.IntPtr>();
+	private static readonly System.Collections.Generic.HashSet<System.IntPtr> goodClasses = new System.Collections.Generic.HashSet<System.IntPtr>();
 
 	private int repairs;
 
@@ -411,7 +411,7 @@ internal sealed class VrSettings
 		}
 	};
 
-	private readonly HashSet<string> templateMissingLogged = new HashSet<string>();
+	private readonly System.Collections.Generic.HashSet<string> templateMissingLogged = new System.Collections.Generic.HashSet<string>();
 
 	private int pagesLogged;
 
@@ -2249,7 +2249,7 @@ internal sealed class VrSettings
 	private static int Isolate(System.Collections.Generic.IEnumerable<Transform> keepRows)
 	{
 		Il2CppSystem.Type pageType = Il2CppType.Of<TabPage>();
-		HashSet<System.IntPtr> keep = new HashSet<System.IntPtr>();
+		System.Collections.Generic.HashSet<System.IntPtr> keep = new System.Collections.Generic.HashSet<System.IntPtr>();
 		System.Collections.Generic.List<Transform> parents = new System.Collections.Generic.List<Transform>();
 		Transform page = null;
 		foreach (Transform keepRow in keepRows)

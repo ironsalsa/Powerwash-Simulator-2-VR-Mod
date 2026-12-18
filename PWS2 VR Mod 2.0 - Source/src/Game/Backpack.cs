@@ -289,7 +289,7 @@ internal sealed class Backpack
 
 	private float nextVisibleCheck;
 
-	private readonly HashSet<string> visibleLogged = new HashSet<string>();
+	private readonly System.Collections.Generic.HashSet<string> visibleLogged = new System.Collections.Generic.HashSet<string>();
 
 	private MeshRenderer? caseRenderer;
 
@@ -1729,7 +1729,7 @@ internal sealed class Backpack
 		}
 		try
 		{
-			HashSet<int> belt = new HashSet<int>();
+			System.Collections.Generic.HashSet<int> belt = new System.Collections.Generic.HashSet<int>();
 			Belt?.NozzleIds(belt);
 			if (kind == GameInput.Prop.Extension)
 			{

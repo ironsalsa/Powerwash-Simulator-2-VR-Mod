@@ -44,7 +44,7 @@ internal sealed class UiPresenter
 
 	private Quaternion menuRotation = Quaternion.identity;
 
-	private readonly HashSet<System.IntPtr> depthTouched = new HashSet<System.IntPtr>();
+	private readonly System.Collections.Generic.HashSet<System.IntPtr> depthTouched = new System.Collections.Generic.HashSet<System.IntPtr>();
 
 	private readonly List<Canvas> others = new List<Canvas>();
 
@@ -154,7 +154,7 @@ internal sealed class UiPresenter
 
 	private readonly List<Transform> tooltips = new List<Transform>();
 
-	private readonly HashSet<System.IntPtr> tooltipKnown = new HashSet<System.IntPtr>();
+	private readonly System.Collections.Generic.HashSet<System.IntPtr> tooltipKnown = new System.Collections.Generic.HashSet<System.IntPtr>();
 
 	private int tooltipHierarchy = -1;
 
@@ -1252,7 +1252,7 @@ internal sealed class UiPresenter
 		{
 			return;
 		}
-		HashSet<System.IntPtr> path = new HashSet<System.IntPtr>();
+		System.Collections.Generic.HashSet<System.IntPtr> path = new System.Collections.Generic.HashSet<System.IntPtr>();
 		List<(Transform, Transform)> tops = new List<(Transform, Transform)>();
 		array = keep;
 		foreach (Transform start in array)
@@ -1288,7 +1288,7 @@ internal sealed class UiPresenter
 				break;
 			}
 		}
-		HashSet<System.IntPtr> done = new HashSet<System.IntPtr>();
+		System.Collections.Generic.HashSet<System.IntPtr> done = new System.Collections.Generic.HashSet<System.IntPtr>();
 		foreach (var item in tops)
 		{
 			Transform start2 = item.Item1;

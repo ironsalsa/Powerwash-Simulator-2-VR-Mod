@@ -100,7 +100,7 @@ internal sealed class Clipboard
 
 	private float nextTidy;
 
-	private readonly HashSet<IntPtr> throughMaterials = new HashSet<IntPtr>();
+	private readonly System.Collections.Generic.HashSet<IntPtr> throughMaterials = new System.Collections.Generic.HashSet<IntPtr>();
 
 	private int tidyLogs;
 

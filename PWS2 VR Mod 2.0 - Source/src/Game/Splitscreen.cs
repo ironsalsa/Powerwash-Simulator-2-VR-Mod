@@ -43,7 +43,7 @@ internal static class Splitscreen
 
 	private static bool horizontalNow;
 
-	private static readonly HashSet<IntPtr> openLists = new HashSet<IntPtr>();
+	private static readonly System.Collections.Generic.HashSet<IntPtr> openLists = new System.Collections.Generic.HashSet<IntPtr>();
 
 	private const float OpenListScale = 0.4433333f;
 
@@ -67,17 +67,17 @@ internal static class Splitscreen
 
 	private static readonly Dictionary<IntPtr, (float Factor, Vector2 Parent)> fitted = new Dictionary<IntPtr, (float, Vector2)>();
 
-	private static readonly HashSet<string> named = new HashSet<string>();
+	private static readonly System.Collections.Generic.HashSet<string> named = new System.Collections.Generic.HashSet<string>();
 
-	private static readonly HashSet<IntPtr> dumped = new HashSet<IntPtr>();
+	private static readonly System.Collections.Generic.HashSet<IntPtr> dumped = new System.Collections.Generic.HashSet<IntPtr>();
 
-	private static readonly HashSet<IntPtr> currencySearched = new HashSet<IntPtr>();
+	private static readonly System.Collections.Generic.HashSet<IntPtr> currencySearched = new System.Collections.Generic.HashSet<IntPtr>();
 
-	private static readonly HashSet<IntPtr> logged = new HashSet<IntPtr>();
+	private static readonly System.Collections.Generic.HashSet<IntPtr> logged = new System.Collections.Generic.HashSet<IntPtr>();
 
-	private static readonly HashSet<IntPtr> seen = new HashSet<IntPtr>();
+	private static readonly System.Collections.Generic.HashSet<IntPtr> seen = new System.Collections.Generic.HashSet<IntPtr>();
 
-	private static readonly HashSet<(IntPtr, string)> loggedMoves = new HashSet<(IntPtr, string)>();
+	private static readonly System.Collections.Generic.HashSet<(IntPtr, string)> loggedMoves = new System.Collections.Generic.HashSet<(IntPtr, string)>();
 
 	private static readonly Dictionary<IntPtr, RectTransform[]> loadoutMessages = new Dictionary<IntPtr, RectTransform[]>();
 

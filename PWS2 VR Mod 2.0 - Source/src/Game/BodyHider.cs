@@ -37,7 +37,7 @@ internal sealed class BodyHider
 
 	private readonly List<Entry> entries = new List<Entry>();
 
-	private readonly HashSet<System.IntPtr> known = new HashSet<System.IntPtr>();
+	private readonly System.Collections.Generic.HashSet<System.IntPtr> known = new System.Collections.Generic.HashSet<System.IntPtr>();
 
 	private int lastHierarchy = -1;
 

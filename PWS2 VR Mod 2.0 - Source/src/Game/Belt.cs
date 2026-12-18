@@ -104,7 +104,7 @@ internal sealed class Belt
 
 	private static readonly int[] StandardDegrees = new int[4] { 0, 15, 25, 40 };
 
-	private readonly HashSet<string> loggedSets = new HashSet<string>();
+	private readonly System.Collections.Generic.HashSet<string> loggedSets = new System.Collections.Generic.HashSet<string>();
 
 	private float SlotRadius
 	{
@@ -255,7 +255,7 @@ internal sealed class Belt
 		models = new NozzleModels(log);
 	}
 
-	internal void NozzleIds(HashSet<int> into)
+	internal void NozzleIds(System.Collections.Generic.HashSet<int> into)
 	{
 		foreach (Slot slot in slots)
 		{
@@ -638,7 +638,7 @@ internal sealed class Belt
 		}
 		int equippedId = current.Nozzle?.UniqueId ?? (-1);
 		System.Collections.Generic.List<NozzleData> owned = new System.Collections.Generic.List<NozzleData>();
-		HashSet<int> taken = new HashSet<int>();
+		System.Collections.Generic.HashSet<int> taken = new System.Collections.Generic.HashSet<int>();
 		StringBuilder key = new StringBuilder();
 		for (int index = 0; index < compatible.Count; index++)
 		{

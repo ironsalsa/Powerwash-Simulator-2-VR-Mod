@@ -15,7 +15,7 @@ internal static class ArmBones
 
 	private static Dictionary<string, (string Root, string[] Bones)>? known;
 
-	private static readonly HashSet<string> reported = new HashSet<string>();
+	private static readonly System.Collections.Generic.HashSet<string> reported = new System.Collections.Generic.HashSet<string>();
 
 	private static readonly string SkeletonFile = Path.Combine(MelonEnvironment.UserDataDirectory, "PowerWashVR", "ArmSkeleton.txt");
 
@@ -222,7 +222,7 @@ internal static class ArmBones
 			{
 				return;
 			}
-			HashSet<string> seen = new HashSet<string>();
+			System.Collections.Generic.HashSet<string> seen = new System.Collections.Generic.HashSet<string>();
 			List<(string, Vector3, Quaternion, Vector3)> list = new List<(string, Vector3, Quaternion, Vector3)>();
 			for (int index = 0; index < bones.Length; index++)
 			{
